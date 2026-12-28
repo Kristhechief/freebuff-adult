@@ -304,22 +304,46 @@ async function handleStream(env, id) {
 // ------------------------------------------------------- stream resolution
 
 // Fetch the video page and find the master playlist URL.
-// xHamster answers requests from Cloudflare Worker IPs (and all its mirror
-// domains) with 451/503, so when the direct fetch fails the page is read
-// through a reader service instead. The stream files on xhcdn.com are not
-// blocked and are fetched by the Worker as usual.
+// xHamster sometimes answers requests from Cloudflare Worker IPs (and its
+// mirror domains) with 451/503, so there is a reader fallback besides the
+// direct fetch. The stream files on xhcdn.com are not blocked and are fetched
+// by the Worker as usual.
 async function fetchVideoPage(pageUrl, env) {
+  const apiKey = (env && env.JINA_API_KEY) || "";
+  if (apiKey) {
+    // Use whichever answers first: the direct read (fast where xHamster does
+    // not block the Worker IP) or r.jina.ai (about 1 s, works from anywhere).
+    return await firstPage([fetchDirectPage(pageUrl), fetchJinaPage(pageUrl, apiKey)]);
+  }
   const direct = await fetchDirectPage(pageUrl);
   if (direct) return direct;
 
-  // r.jina.ai: full page HTML, but only the preload links and the title
-  // (selector), so the reply is small. A free Jina API key is needed because
-  // Jina blocks anonymous requests from Cloudflare IPs.
-  const jina = await fetchJinaPage(pageUrl, (env && env.JINA_API_KEY) || "");
-  if (jina) return jina;
-
-  // api.microlink.io: no key, but slower (about 10 s) and about 50 reads/day.
+  // No Jina key: r.jina.ai refuses anonymous requests from Cloudflare IPs, so
+  // the last resort is api.microlink.io. It is slow (about 10-20 s) and its
+  // free quota is shared across Cloudflare's IPs, so it often fails.
   return await fetchMicrolinkPage(pageUrl);
+}
+
+// Resolve with the first promise that returns a useful page (not null).
+function firstPage(promises) {
+  return new Promise((resolve) => {
+    let pending = promises.length;
+    if (!pending) {
+      resolve(null);
+      return;
+    }
+    for (const promise of promises) {
+      const settle = (value) => {
+        if (value) {
+          resolve(value);
+          return;
+        }
+        pending -= 1;
+        if (pending === 0) resolve(null);
+      };
+      promise.then(settle, () => settle(null));
+    }
+  });
 }
 
 async function fetchDirectPage(pageUrl) {
