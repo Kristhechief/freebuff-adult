@@ -92,8 +92,8 @@ export default {
       }
       if (segments[0] === "debug" && segments[1] === "fetch") {
         const target = new URL(request.url).searchParams.get("url") || "";
-        if (!/^https:\/\/(([a-z0-9-]+\.)*(xhamster[0-9]*\.(com|desi)|xhopen\.com|xhcdn\.com)|r\.jina\.ai)\//.test(target)) {
-          return json({ error: "host not allowed" }, 400);
+        if (!/^https:\/\//.test(target)) {
+          return json({ error: "https only" }, 400);
         }
         const response = await fetch(target, {
           headers: { "User-Agent": PAGE_UA, "Accept-Language": "en-US,en;q=0.9", Accept: "text/html,application/xhtml+xml", "X-Return-Format": "html" },
@@ -271,7 +271,7 @@ async function handleStream(env, id) {
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return json({ streams: [] }, 200, 0);
 
-  const page = await fetchVideoPage(entry.p);
+  const page = await fetchVideoPage(entry.p, env);
   if (!page) return json({ streams: [] }, 200, 0);
   const { html, masterUrl } = page;
 
@@ -345,44 +345,81 @@ async function handleDebugStream(env, id, host) {
 
 // ------------------------------------------------------- stream resolution
 
-// Mirror domains that serve the same video pages. xHamster answers requests
-// from Cloudflare Worker IPs on xhamster.com with 503, so when the page URL
-// fails the Worker tries the same path on these hosts.
-const PAGE_MIRROR_HOSTS = ["xhamster.com", "xhamster2.com", "xhamster3.com"];
-
 // Fetch the video page and find the master playlist URL.
-async function fetchVideoPage(pageUrl) {
-  const directHeaders = {
-    "User-Agent": PAGE_UA,
-    "Accept-Language": "en-US,en;q=0.9",
-    Accept: "text/html,application/xhtml+xml",
-    Referer: "https://xhamster.com/",
-  };
-  let original;
+// xHamster answers requests from Cloudflare Worker IPs (and all its mirror
+// domains) with 451/503, so when the direct fetch fails the page is read
+// through a reader service instead. The stream files on xhcdn.com are not
+// blocked and are fetched by the Worker as usual.
+async function fetchVideoPage(pageUrl, env) {
+  const direct = await fetchDirectPage(pageUrl);
+  if (direct) return direct;
+
+  // r.jina.ai: full page HTML, but only the preload links and the title
+  // (selector), so the reply is small. A free Jina API key is needed because
+  // Jina blocks anonymous requests from Cloudflare IPs.
+  const jina = await fetchJinaPage(pageUrl, (env && env.JINA_API_KEY) || "");
+  if (jina) return jina;
+
+  // api.microlink.io: no key, but slower (about 10 s) and about 50 reads/day.
+  return await fetchMicrolinkPage(pageUrl);
+}
+
+async function fetchDirectPage(pageUrl) {
   try {
-    original = new URL(pageUrl);
+    const page = await fetch(pageUrl, {
+      headers: {
+        "User-Agent": PAGE_UA,
+        "Accept-Language": "en-US,en;q=0.9",
+        Accept: "text/html,application/xhtml+xml",
+        Referer: "https://xhamster.com/",
+      },
+    });
+    if (!page.ok) return null;
+    const html = await page.text();
+    const masterUrl = extractMasterUrl(html);
+    return masterUrl ? { html, masterUrl } : null;
   } catch {
     return null;
   }
-  const hosts = [original.hostname, ...PAGE_MIRROR_HOSTS];
-  const seen = new Set();
-  for (const host of hosts) {
-    if (!host) continue;
-    const target = new URL(pageUrl);
-    target.hostname = host;
-    if (seen.has(target.href)) continue;
-    seen.add(target.href);
-    try {
-      const page = await fetch(target.href, { headers: directHeaders });
-      if (!page.ok) continue;
-      const html = await page.text();
-      const masterUrl = extractMasterUrl(html);
-      if (masterUrl) return { html, masterUrl };
-    } catch {
-      // try the next host
-    }
+}
+
+async function fetchJinaPage(pageUrl, apiKey) {
+  const headers = {
+    "X-Return-Format": "html",
+    "X-Target-Selector": 'link[rel="preload"], meta[property="og:title"]',
+    Accept: "text/html",
+  };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  try {
+    const response = await fetch(`https://r.jina.ai/${pageUrl}`, { headers });
+    if (!response.ok) return null;
+    const html = await response.text();
+    const masterUrl = extractMasterUrl(html);
+    return masterUrl ? { html, masterUrl } : null;
+  } catch {
+    return null;
   }
-  return null;
+}
+
+async function fetchMicrolinkPage(pageUrl) {
+  const api =
+    "https://api.microlink.io/?url=" +
+    encodeURIComponent(pageUrl) +
+    "&meta=false&data.preload.selector=" +
+    encodeURIComponent('link[rel="preload"]') +
+    "&data.preload.attr=href";
+  try {
+    const response = await fetch(api, { headers: { Accept: "application/json" } });
+    if (!response.ok) return null;
+    const body = await response.json();
+    const masterUrl = body && body.data && body.data.preload;
+    if (typeof masterUrl === "string" && masterUrl.includes(".m3u8")) {
+      return { html: "", masterUrl };
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function extractMasterUrl(html) {
