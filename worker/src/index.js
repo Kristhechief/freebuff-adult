@@ -8,9 +8,21 @@ const PAGE_UA =
 
 const DATA_CACHE_MS = 120000; // in-isolate cache for data/*.json
 const MAX_ITEMS_PER_RESPONSE = 200;
+const SEARCH_PAGE_SIZE = 60;
 const ID_RE = /^xh-video-\d+$/;
 const CATALOG_ID_RE = /^xh-[a-z0-9-]+$/;
 const SEARCH_CATALOG_RE = /^([a-z0-9]+)-search$/;
+const ID_PARTS_RE = /^([a-z0-9]+)-video-(\d+)$/;
+const SEARCH_KEY_LEN = 2;
+// Must stay the same as STOP_WORDS in scraper/scrape.py.
+const STOP_WORDS = new Set(
+  (
+    "the a an and or of in on at to for with from by as is are was were be been " +
+    "being it its this that these those he she his her him they them their we our " +
+    "you your i me my not no but so if then than too very just can will do does " +
+    "did have has had what when where who how all any out up down off over under into"
+  ).split(" ")
+);
 
 // Used for the manifest when GitHub raw is unreachable, so the addon still loads.
 const FALLBACK_CATALOGS = [
@@ -124,59 +136,71 @@ async function handleCatalog(env, catalogId, extra) {
   return json({ metas: items.map(toMeta) }, 200, 120);
 }
 
-// Search reads the title index the scraper builds from the catalog data
-// (data/search/<site>.json). It never fetches pages from the site. Streams are
+// Search reads the title index shards the scraper builds from the catalog data
+// (data/search/<site>/<key>.json). It never fetches pages from the site. A
+// search reads only the shard for the first two letters of the first content
+// word in the query. Each row is [video number, title, poster]. Streams are
 // still resolved only when the user opens one result.
 async function handleSearch(env, site, extra) {
   const { skip, search } = parseExtras(extra);
   const query = (search || "").trim();
   if (!query) return json({ metas: [] }, 200, 0);
 
-  const tokens = tokenize(query);
-  if (!tokens.length) return json({ metas: [] }, 200, 0);
+  const allTokens = tokenize(query);
+  const contentTokens = allTokens.filter(
+    (token) => token.length >= SEARCH_KEY_LEN && !STOP_WORDS.has(token)
+  );
+  if (!contentTokens.length) return json({ metas: [] }, 200, 0);
 
-  const data = await getSearchData(env, site);
-  const items = (data && Array.isArray(data.items) && data.items) || [];
-  const wholeQuery = tokens.join(" ");
+  const key = contentTokens[0].slice(0, SEARCH_KEY_LEN);
+  const data = await getSearchData(env, site, key);
+  const rows = (data && Array.isArray(data.items) && data.items) || [];
+  if (!rows.length) return json({ metas: [] }, 200, 60);
+
+  // One regex pair per token: the token must start a word in the title. A
+  // one-letter token only matches a whole one-letter word.
+  const matchers = allTokens.map((token) => {
+    const esc = escapeRegExp(token);
+    const prefix = token.length >= 2 ? "" : "(?:[^a-z0-9]|$)";
+    return {
+      re: new RegExp(`(?:^|[^a-z0-9])${esc}${prefix}`),
+      wholeRe: new RegExp(`(?:^|[^a-z0-9])${esc}(?:[^a-z0-9]|$)`),
+    };
+  });
+  const wholeQuery = allTokens.join(" ");
   const scored = [];
 
-  for (const item of items) {
-    const title = (item && item.title) || "";
-    const titleTokens = tokenize(title);
-    if (!titleTokens.length) continue;
+  for (const row of rows) {
+    const title = (row && row[1]) || "";
+    if (!title) continue;
+    const lower = title.toLowerCase();
 
     let score = 0;
     let matches = true;
-    for (const token of tokens) {
-      let best = -1;
-      for (let i = 0; i < titleTokens.length; i += 1) {
-        if (!titleTokens[i].startsWith(token)) continue;
-        if (best === -1) {
-          best = i;
-          continue;
-        }
-        // Prefer a whole-word match over a prefix match, and an earlier word.
-        const whole = titleTokens[i] === token ? 2 : 1;
-        const known = titleTokens[best] === token ? 2 : 1;
-        if (whole > known) best = i;
-      }
-      if (best === -1) {
+    for (const { re, wholeRe } of matchers) {
+      if (!re.test(lower)) {
         matches = false;
         break;
       }
-      score += titleTokens[best] === token ? 3 : 1;
+      // A whole-word match ranks higher than a prefix match.
+      score += wholeRe.test(lower) ? 3 : 1;
     }
     if (!matches) continue;
 
-    const lower = title.toLowerCase();
-    if (lower === query.toLowerCase()) score += 100;
+    if (lower === wholeQuery) score += 100;
     else if (lower.includes(wholeQuery)) score += 20;
     else if (lower.startsWith(wholeQuery)) score += 10;
-    scored.push({ item, score });
+    scored.push({ row, score });
   }
 
-  scored.sort((a, b) => b.score - a.score || (b.item.views || 0) - (a.item.views || 0));
-  const metas = scored.slice(skip, skip + MAX_ITEMS_PER_RESPONSE).map((entry) => toMeta(entry.item));
+  scored.sort((a, b) => b.score - a.score);
+  const metas = scored.slice(skip, skip + SEARCH_PAGE_SIZE).map(({ row }) => ({
+    id: `${site}-video-${row[0]}`,
+    type: "movie",
+    name: row[1],
+    poster: row[2] || undefined,
+    posterShape: "landscape",
+  }));
   return json({ metas }, 200, 60);
 }
 
@@ -396,18 +420,23 @@ async function getCatalog(env, catalogId) {
   }
 }
 
-async function getSearchData(env, site) {
+async function getSearchData(env, site, key) {
   try {
-    return await fetchData(env, `search/${site}.json`);
+    return await fetchData(env, `search/${site}/${key}.json`);
   } catch {
     return null;
   }
 }
 
 async function getIndexEntry(env, id) {
+  const parts = id.match(ID_PARTS_RE);
+  if (!parts) return null;
+  const digits = parts[2];
+  if (digits.length < 2) return null;
+  const bucket = digits.slice(-2);
   try {
-    const index = await fetchData(env, "index.json");
-    return (index && index.items && index.items[id]) || null;
+    const shard = await fetchData(env, `meta/${parts[1]}/${bucket}.json`);
+    return (shard && shard.items && shard.items[id]) || null;
   } catch {
     return null;
   }
@@ -427,6 +456,10 @@ function toMeta(item) {
     runtime: item.duration ? runtimeText(item.duration) : undefined,
     description: summaryText(item),
   };
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function tokenize(value) {

@@ -2,13 +2,20 @@
 """Scrape xHamster catalogs into static JSON files under data/.
 
 Data layout (committed by the GitHub Actions workflow):
-  data/catalogs.json         list of catalogs: id, name, url, count
-  data/catalog/<id>.json     one catalog: {id, name, items: [...]}
-  data/index.json            item id -> {p: pageURL, c: [catalog ids]}
-  data/search/<site>.json    unique videos for title search: {site, items: [...]}
+  data/catalogs.json              list of catalogs: id, name, url, count
+  data/catalog/<id>.json          one catalog: {id, name, items: [...]}
+  data/meta/<site>/<bucket>.json  shard of: item id -> {p: pageURL, c: [catalog ids]}
+  data/search/<site>/<key>.json   shard of unique videos for title search
 
-Every catalog fetches page 1 and page 2 of its listing. Video pages are NOT
-fetched here. Streams are resolved later, only for the title the user clicks.
+The meta shards are keyed by the last two digits of the item id. The search
+shards are keyed by the first two letters of each title word (common stop
+words are skipped). Each search row is [video number, title, poster]. So one
+search or play request reads only a small file.
+
+Catalogs = every category on xhamster.com/categories, with the trending
+categories first. Each catalog fetches page 1 and page 2 of its trending
+listing (the category URL and <category URL>/2). Video pages are NOT fetched
+here. Streams are resolved later, only for the title the user clicks.
 """
 
 from __future__ import annotations
@@ -27,14 +34,23 @@ SITE = "https://xhamster.com"
 HOME_URL = f"{SITE}/"
 CATEGORIES_URL = f"{SITE}/categories"
 PAGES_PER_CATALOG = 2
-MAX_WORKERS = 4
+MAX_WORKERS = 6
 TIMEOUT = 25
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 CATALOG_DIR = DATA / "catalog"
+META_DIR = DATA / "meta"
 SEARCH_DIR = DATA / "search"
 SITE_PREFIX = "xh"
+SEARCH_KEY_LEN = 2
+# Must stay the same as STOP_WORDS in worker/src/index.js.
+STOP_WORDS = frozenset(
+    "the a an and or of in on at to for with from by as is are was were be been "
+    "being it its this that these those he she his her him they them their we our "
+    "you your i me my not no but so if then than too very just can will do does "
+    "did have has had what when where who how all any out up down off over under into".split()
+)
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -162,11 +178,20 @@ def clean_item(raw: dict) -> dict | None:
         "poster": poster,
         "background": image,
         "duration": int(raw.get("duration") or 0),
-        "views": int(raw.get("views") or 0),
+        "views": round_views(int(raw.get("views") or 0)),
         "created": int(raw.get("created") or 0),
         "uploader": uploader or "",
         "pageURL": page_url,
     }
+
+
+def round_views(views: int) -> int:
+    """Keep 3 significant digits. Keeps the shown count stable between scrapes
+    so the data files do not change on every run just because views tick up."""
+    if views < 1000:
+        return views
+    magnitude = 10 ** (len(str(views)) - 3)
+    return int(round(views / magnitude) * magnitude)
 
 
 def slug_from_url(url: str) -> str:
@@ -198,29 +223,40 @@ def page_urls(catalog_url: str) -> list[str]:
     return urls
 
 
-def get_trending_catalogs() -> list[dict]:
-    """Catalogs = the 'trending' categories on xhamster.com/categories."""
+def get_category_catalogs() -> list[dict]:
+    """Catalogs = every category on xhamster.com/categories, trending first."""
     initials = extract_initials(fetch_html(CATEGORIES_URL))
-    try:
-        items = initials["layoutPage"]["popular"]["trending"]["items"]
-    except (KeyError, TypeError) as error:
-        raise RuntimeError("trending section not found on categories page") from error
+    popular = (initials.get("layoutPage") or {}).get("popular") or {}
+    trending = (popular.get("trending") or {}).get("items") or []
+    if not trending:
+        raise RuntimeError("trending section not found on categories page")
+
+    groups = [trending]
+    for group in popular.get("assignable") or []:
+        if isinstance(group, dict) and isinstance(group.get("items"), list):
+            groups.append(group["items"])
 
     catalogs = []
     seen = set()
-    for item in items:
-        name = (item.get("name") or "").strip()
-        url = (item.get("url") or "").strip()
-        if not name or not url.startswith("http"):
-            continue
-        slug = slug_from_url(url)
-        catalog_id = catalog_id_for(url, slug)
-        if not slug or catalog_id in seen:
-            continue
-        seen.add(catalog_id)
-        catalogs.append({"id": catalog_id, "name": name, "url": url})
+    for items in groups:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = (item.get("name") or "").strip()
+            url = (item.get("url") or "").strip().rstrip("/")
+            # Only real category pages: /categories/<slug>. Skip /categories/x/vr etc.
+            if not name or not url.startswith(f"{SITE}/categories/"):
+                continue
+            if url.count("/") != 4:
+                continue
+            slug = slug_from_url(url)
+            catalog_id = catalog_id_for(url, slug)
+            if not slug or catalog_id in seen:
+                continue
+            seen.add(catalog_id)
+            catalogs.append({"id": catalog_id, "name": name, "url": url})
     if not catalogs:
-        raise RuntimeError("no trending categories found")
+        raise RuntimeError("no categories found")
     return catalogs
 
 
@@ -244,9 +280,52 @@ def write_if_changed(path: Path, obj) -> bool:
     return True
 
 
+def write_shards(directory: Path, shards: dict, wrap) -> int:
+    """Write one JSON file per shard and delete shard files no longer used."""
+    directory.mkdir(parents=True, exist_ok=True)
+    names = set()
+    written = 0
+    for key, value in shards.items():
+        name = f"{key}.json"
+        names.add(name)
+        if write_if_changed(directory / name, wrap(value)):
+            written += 1
+    for stale in directory.glob("*.json"):
+        if stale.name not in names:
+            stale.unlink()
+            log(f"removed stale shard {stale.parent.name}/{stale.name}")
+    return written
+
+
+def meta_bucket(item_id: str) -> str:
+    """Bucket for the meta shard: the last two digits of the item id."""
+    match = re.search(r"(\d{2})$", item_id)
+    return match.group(1) if match else "xx"
+
+
+def search_keys(title: str) -> set[str]:
+    """Search shard keys for a title: first two letters of each content word."""
+    words = re.split(r"[^a-z0-9]+", (title or "").lower())
+    return {
+        word[:SEARCH_KEY_LEN]
+        for word in words
+        if len(word) >= SEARCH_KEY_LEN and word not in STOP_WORDS
+    }
+
+
+def search_row(item: dict) -> list:
+    """Compact search row: [video number, title, poster]."""
+    number = item["id"].rsplit("-", 1)[-1]
+    try:
+        number = int(number)
+    except ValueError:
+        pass
+    return [number, item["title"], item.get("poster") or ""]
+
+
 def main() -> int:
     catalogs = [{"id": "xh-home", "name": "Home", "url": HOME_URL}]
-    catalogs += get_trending_catalogs()
+    catalogs += get_category_catalogs()
 
     # Fetch every listing page (2 per catalog) in a small thread pool.
     jobs = []
@@ -291,7 +370,7 @@ def main() -> int:
         return 1
 
     output_catalogs = []
-    index_items: dict[str, dict] = {}
+    meta_shards: dict[str, dict[str, dict]] = {}
     search_items: dict[str, dict] = {}
     kept_ids: set[str] = set()
 
@@ -317,7 +396,8 @@ def main() -> int:
             }
         )
         for item in items:
-            entry = index_items.setdefault(item["id"], {"p": item["pageURL"], "c": []})
+            bucket = meta_shards.setdefault(meta_bucket(item["id"]), {})
+            entry = bucket.setdefault(item["id"], {"p": item["pageURL"], "c": []})
             if catalog["id"] not in entry["c"]:
                 entry["c"].append(catalog["id"])
             search_items.setdefault(item["id"], item)
@@ -329,17 +409,34 @@ def main() -> int:
                 stale.unlink()
                 log(f"removed stale catalog {stale.name}")
 
+    search_shards: dict[str, list[list]] = {}
+    for item in search_items.values():
+        row = search_row(item)
+        for key in search_keys(item.get("title") or ""):
+            search_shards.setdefault(key, []).append(row)
+    for rows in search_shards.values():
+        rows.sort(key=lambda row: (str(row[0]), row[1]))
+
+    meta_shards = {
+        key: dict(sorted(items.items())) for key, items in sorted(meta_shards.items())
+    }
+
     write_if_changed(DATA / "catalogs.json", output_catalogs)
-    write_if_changed(DATA / "index.json", {"items": index_items})
-    write_if_changed(
-        SEARCH_DIR / f"{SITE_PREFIX}.json",
-        {"site": SITE, "items": list(search_items.values())},
-    )
+    write_shards(META_DIR / SITE_PREFIX, meta_shards, lambda items: {"items": items})
+    write_shards(SEARCH_DIR / SITE_PREFIX, search_shards, lambda items: {"items": items})
+
+    # The old single-file layout is no longer read by the Worker.
+    for legacy in (DATA / "index.json", SEARCH_DIR / f"{SITE_PREFIX}.json"):
+        if legacy.exists():
+            legacy.unlink()
+            log(f"removed old file {legacy.relative_to(DATA)}")
 
     total = sum(c["count"] for c in output_catalogs)
+    biggest = max((len(v) for v in search_shards.values()), default=0)
     log(
         f"OK {len(output_catalogs)} catalogs, {total} catalog entries, "
-        f"{len(index_items)} unique videos, {failures} failed page(s)"
+        f"{len(search_items)} unique videos, {len(search_shards)} search shards "
+        f"(largest {biggest} items), {failures} failed page(s)"
     )
     return 0
 
