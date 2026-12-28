@@ -281,8 +281,8 @@ async function handleStream(env, id, debug) {
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return json({ streams: [] }, 200, 0);
 
-  const page = await fetchVideoPage(entry.p, env);
-  if (!page) return json({ streams: [] }, 200, 0);
+  const page = await fetchVideoPage(entry.p, env, debug);
+  if (!page) return json(debug ? { streams: [], _debug: { page: null } } : { streams: [] }, 200, 0);
   const { html, masterUrl } = page;
 
   const tVariants = Date.now();
@@ -376,7 +376,10 @@ async function fetchVideoPage(pageUrl, env, debug) {
     };
     const page = await firstPage([
       fetchDirectPage(pageUrl).then(mark("direct")),
-      fetchJinaPage(pageUrl, apiKey).then(mark("jina")),
+      // r.jina.ai is normally fast, but it sometimes hangs for 15-20 s. Start a
+      // second attempt when the first one is still pending after 2.5 s; the
+      // first useful page wins.
+      hedge(() => fetchJinaPage(pageUrl, apiKey), 2500).then(mark("jina")),
     ]);
     if (page && debug) page._debug = Object.assign({ path: "race" }, marks);
     return page;
@@ -388,6 +391,41 @@ async function fetchVideoPage(pageUrl, env, debug) {
   // the last resort is api.microlink.io. It is slow (about 10-20 s) and its
   // free quota is shared across Cloudflare's IPs, so it often fails.
   return await fetchMicrolinkPage(pageUrl);
+}
+
+// Call fn() now. If it is still pending after delayMs, call fn() again and
+// resolve with the first useful value (not null). Resolves null when every
+// started attempt has failed.
+function hedge(fn, delayMs) {
+  return new Promise((resolve) => {
+    let pendingAttempts = 0;
+    let settled = false;
+    let timer = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    const start = () => {
+      pendingAttempts += 1;
+      fn().then(
+        (value) => {
+          pendingAttempts -= 1;
+          if (value) finish(value);
+          else if (pendingAttempts === 0) finish(null);
+        },
+        () => {
+          pendingAttempts -= 1;
+          if (pendingAttempts === 0) finish(null);
+        }
+      );
+    };
+    timer = setTimeout(() => {
+      if (!settled) start();
+    }, delayMs);
+    start();
+  });
 }
 
 // Resolve with the first promise that returns a useful page (not null).
