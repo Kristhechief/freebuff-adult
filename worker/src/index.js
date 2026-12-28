@@ -1,0 +1,464 @@
+// xHamster addon for Nuvio (Stremio addon protocol).
+// Catalog + meta data comes from the JSON files the GitHub Actions scraper
+// commits under data/. Streams are resolved live, for the clicked title only.
+
+const PAGE_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const DATA_CACHE_MS = 120000; // in-isolate cache for data/*.json
+const MAX_ITEMS_PER_RESPONSE = 200;
+const ID_RE = /^xh-video-\d+$/;
+const CATALOG_ID_RE = /^xh-[a-z0-9-]+$/;
+
+// Used for the manifest when GitHub raw is unreachable, so the addon still loads.
+const FALLBACK_CATALOGS = [
+  ["xh-home", "Home"],
+  ["xh-cat-amateur", "Amateur"],
+  ["xh-cat-mature", "Mature"],
+  ["xh-cat-homemade", "Homemade"],
+  ["xh-cat-anal", "Anal"],
+  ["xh-cat-bbw", "BBW"],
+  ["xh-cat-american", "American"],
+  ["xh-cat-granny", "Granny"],
+  ["xh-cat-milf", "MILF"],
+  ["xh-cat-mom", "Mom"],
+  ["xh-cat-asian", "Asian"],
+  ["xh-cat-lesbian", "Lesbian"],
+  ["xh-cat-creampie", "Creampie"],
+];
+
+const dataCache = new Map();
+
+export default {
+  async fetch(request, env) {
+    try {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: corsHeaders() });
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return json({ error: "method not allowed" }, 405);
+      }
+
+      const url = new URL(request.url);
+      const segments = url.pathname
+        .split("/")
+        .filter(Boolean)
+        .map(safeDecode);
+
+      if (segments.length === 0) {
+        return text("xHamster addon for Nuvio. Manifest: /manifest.json\n");
+      }
+      if (segments.length === 1 && stripJson(segments[0]) === "manifest") {
+        return handleManifest(env);
+      }
+      if (segments[0] === "catalog" && segments[1] === "movie" && segments[2]) {
+        const catalogId = stripJson(segments[2]);
+        const extra = segments[3] ? stripJson(segments[3]) : "";
+        return handleCatalog(env, catalogId, extra);
+      }
+      if (segments[0] === "meta" && segments[1] === "movie" && segments[2]) {
+        return handleMeta(env, stripJson(segments[2]));
+      }
+      if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
+        return handleStream(env, stripJson(segments[2]));
+      }
+      return json({ error: "not found" }, 404);
+    } catch (error) {
+      return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
+    }
+  },
+};
+
+// ---------------------------------------------------------------- handlers
+
+async function handleManifest(env) {
+  const catalogs = await getCatalogs(env);
+  const manifest = {
+    id: "community.xhamster.catalogs",
+    version: "1.0.0",
+    name: "xHamster",
+    description: "xHamster catalogs by trending category, with video sources in each available quality.",
+    types: ["movie"],
+    idPrefixes: ["xh-video-"],
+    resources: [
+      "catalog",
+      { name: "meta", types: ["movie"], idPrefixes: ["xh-video-"] },
+      { name: "stream", types: ["movie"], idPrefixes: ["xh-video-"] },
+    ],
+    catalogs: catalogs.map((catalog) => ({
+      type: "movie",
+      id: catalog.id,
+      name: catalog.name,
+      extra: [{ name: "skip" }],
+    })),
+  };
+  return json(manifest, 200, 300);
+}
+
+async function handleCatalog(env, catalogId, extra) {
+  if (!CATALOG_ID_RE.test(catalogId)) return json({ metas: [] }, 200, 0);
+  const catalog = await getCatalog(env, catalogId);
+  if (!catalog || !Array.isArray(catalog.items)) return json({ metas: [] }, 200, 30);
+
+  const { skip } = parseExtras(extra);
+  const items = catalog.items.slice(skip, skip + MAX_ITEMS_PER_RESPONSE);
+  const metas = items.map((item) => ({
+    id: item.id,
+    type: "movie",
+    name: item.title,
+    poster: item.poster || undefined,
+    posterShape: "landscape",
+    background: item.background || undefined,
+    releaseInfo: item.created ? String(yearOf(item.created)) : undefined,
+    runtime: item.duration ? runtimeText(item.duration) : undefined,
+    description: summaryText(item),
+  }));
+  return json({ metas }, 200, 120);
+}
+
+async function handleMeta(env, id) {
+  if (!ID_RE.test(id)) return json({ error: "bad id" }, 400);
+  const entry = await getIndexEntry(env, id);
+  if (!entry || !entry.p) return json({ error: "not found" }, 404);
+
+  let item = null;
+  for (const catalogId of entry.c || []) {
+    const catalog = await getCatalog(env, catalogId);
+    const found = catalog && catalog.items && catalog.items.find((i) => i.id === id);
+    if (found) {
+      item = found;
+      break;
+    }
+  }
+  if (!item) return json({ error: "not found" }, 404);
+
+  const catalogs = await getCatalogs(env);
+  const names = new Map(catalogs.map((c) => [c.id, c.name]));
+  const genres = (entry.c || []).map((cid) => names.get(cid)).filter(Boolean);
+
+  const meta = {
+    id,
+    type: "movie",
+    name: item.title,
+    poster: item.poster || undefined,
+    background: item.background || undefined,
+    description: summaryText(item),
+    releaseInfo: item.created ? String(yearOf(item.created)) : undefined,
+    released: item.created ? isoDate(item.created) : undefined,
+    runtime: item.duration ? runtimeText(item.duration) : undefined,
+    genres: genres.length ? genres : undefined,
+    links: item.pageURL
+      ? [{ name: "Open on xHamster", category: "xHamster", url: item.pageURL }]
+      : undefined,
+  };
+  return json({ meta }, 200, 300);
+}
+
+async function handleStream(env, id) {
+  if (!ID_RE.test(id)) return json({ streams: [] }, 200, 0);
+  const entry = await getIndexEntry(env, id);
+  if (!entry || !entry.p) return json({ streams: [] }, 200, 0);
+
+  let html;
+  try {
+    const page = await fetch(entry.p, {
+      headers: {
+        "User-Agent": PAGE_UA,
+        "Accept-Language": "en-US,en;q=0.9",
+        Accept: "text/html,application/xhtml+xml",
+        Referer: "https://xhamster.com/",
+      },
+    });
+    if (!page.ok) return json({ streams: [] }, 200, 0);
+    html = await page.text();
+  } catch {
+    return json({ streams: [] }, 200, 0);
+  }
+
+  const masterUrl = extractMasterUrl(html);
+  if (!masterUrl) return json({ streams: [] }, 200, 0);
+
+  const variants = await getVariants(masterUrl);
+  if (!variants.length) return json({ streams: [] }, 200, 0);
+
+  const pageTitle = extractTitle(html) || id;
+  const streams = variants.map((variant) => ({
+    name: "xHamster",
+    title: `${variant.height}p · ${variant.codec}`,
+    url: variant.url,
+    behaviorHints: {
+      bingeGroup: `xhamster-${variant.codec}-${variant.height}p`,
+      filename: `${safeFileName(pageTitle)}.${variant.height}p.mp4`,
+      proxyHeaders: {
+        request: { Referer: "https://xhamster.com/", Origin: "https://xhamster.com" },
+      },
+    },
+  }));
+  return json({ streams }, 200, 60);
+}
+
+// ------------------------------------------------------- stream resolution
+
+function extractMasterUrl(html) {
+  const preload = html.match(
+    /<link[^>]+rel="preload"[^>]+href="(https:\/\/[^"]+\.m3u8[^"]*)"[^>]*>/i
+  );
+  if (preload) return decodeEntities(preload[1]);
+  const any = html.match(/href="(https:\/\/[^"]+\.m3u8[^"]*)"/i);
+  if (any) return decodeEntities(any[1]);
+  return null;
+}
+
+async function fetchPlaylist(url) {
+  try {
+    const response = await fetch(url, {
+      headers: { "User-Agent": PAGE_UA, Referer: "https://xhamster.com/", Origin: "https://xhamster.com" },
+    });
+    if (!response.ok) return null;
+    const text = await response.text();
+    return text.startsWith("#EXTM3U") ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseMasterPlaylist(text, masterUrl) {
+  const variants = [];
+  const lines = text.split(/\r?\n/);
+  let pending = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("#EXT-X-STREAM-INF")) {
+      const resolution = trimmed.match(/RESOLUTION=(\d+)x(\d+)/);
+      const bandwidth = trimmed.match(/BANDWIDTH=(\d+)/);
+      pending = {
+        width: resolution ? Number(resolution[1]) : 0,
+        height: resolution ? Number(resolution[2]) : 0,
+        bandwidth: bandwidth ? Number(bandwidth[1]) : 0,
+      };
+      continue;
+    }
+    if (trimmed.startsWith("#") || !pending) continue;
+    let url;
+    try {
+      url = new URL(trimmed, masterUrl).href;
+    } catch {
+      pending = null;
+      continue;
+    }
+    const quality = trimmed.match(/(\d{3,4})p/);
+    const height = pending.height || (quality ? Number(quality[1]) : 0);
+    if (url && height) variants.push({ url, height, bandwidth: pending.bandwidth });
+    pending = null;
+  }
+  return variants;
+}
+
+// The page preloads a master playlist for the AV1 renditions (with `_TPL_` in
+// the path). The same template with `h264` gives the H.264 renditions. A video
+// may have more qualities in one codec than in the other, so fetch both and
+// merge them: H.264 wins where both exist (plays on more devices), AV1 fills
+// the rest.
+async function getVariants(masterUrl) {
+  const isAv1Template = masterUrl.includes("_TPL_") && masterUrl.includes("av1");
+  const h264Url = isAv1Template ? masterUrl.replace("av1", "h264") : null;
+
+  const [mainText, h264Text] = await Promise.all([
+    fetchPlaylist(masterUrl),
+    h264Url ? fetchPlaylist(h264Url) : Promise.resolve(null),
+  ]);
+
+  const byHeight = new Map();
+  if (mainText) {
+    const codec = h264Url ? "AV1" : masterUrl.includes("h264") ? "H.264" : "AV1";
+    for (const variant of parseMasterPlaylist(mainText, masterUrl)) {
+      const known = byHeight.get(variant.height);
+      if (!known || variant.bandwidth > known.bandwidth) byHeight.set(variant.height, { ...variant, codec });
+    }
+  }
+  if (h264Text && h264Url) {
+    for (const variant of parseMasterPlaylist(h264Text, h264Url)) {
+      const known = byHeight.get(variant.height);
+      // Always keep the H.264 rendition at this height.
+      if (!known || known.codec !== "H.264") byHeight.set(variant.height, { ...variant, codec: "H.264" });
+    }
+  }
+
+  return [...byHeight.values()].sort((a, b) => b.height - a.height);
+}
+
+// ------------------------------------------------------------- data access
+
+function dataBase(env) {
+  if (env.DATA_BASE) return env.DATA_BASE.replace(/\/+$/, "");
+  return `https://raw.githubusercontent.com/${env.GH_REPO}/${env.GH_BRANCH || "main"}/data`;
+}
+
+async function fetchData(env, path) {
+  const url = `${dataBase(env)}/${path}`;
+  const now = Date.now();
+  const hit = dataCache.get(url);
+  if (hit && hit.expires > now) return hit.data;
+
+  const response = await fetch(url, { headers: { "User-Agent": "xhamster-nuvio-addon" } });
+  if (!response.ok) throw new Error(`data fetch failed: ${response.status} ${path}`);
+  const data = await response.json();
+
+  if (dataCache.size > 100) {
+    for (const [key, value] of dataCache) {
+      if (value.expires <= now) dataCache.delete(key);
+    }
+  }
+  dataCache.set(url, { data, expires: now + DATA_CACHE_MS });
+  return data;
+}
+
+async function getCatalogs(env) {
+  try {
+    const catalogs = await fetchData(env, "catalogs.json");
+    if (Array.isArray(catalogs) && catalogs.length) return catalogs;
+  } catch {
+    // fall through to the built-in list
+  }
+  return FALLBACK_CATALOGS.map(([id, name]) => ({ id, name }));
+}
+
+async function getCatalog(env, catalogId) {
+  try {
+    return await fetchData(env, `catalog/${catalogId}.json`);
+  } catch {
+    return null;
+  }
+}
+
+async function getIndexEntry(env, id) {
+  try {
+    const index = await fetchData(env, "index.json");
+    return (index && index.items && index.items[id]) || null;
+  } catch {
+    return null;
+  }
+}
+
+// ------------------------------------------------------------------ helpers
+
+function parseExtras(extra) {
+  let skip = 0;
+  if (extra) {
+    for (const part of extra.split("&")) {
+      const [rawKey, rawValue = ""] = part.split("=");
+      if (safeDecode(rawKey) === "skip") {
+        const parsed = parseInt(safeDecode(rawValue), 10);
+        if (Number.isFinite(parsed) && parsed > 0) skip = parsed;
+      }
+    }
+  }
+  return { skip };
+}
+
+function summaryText(item) {
+  const parts = [];
+  if (item.views) parts.push(`${formatViews(item.views)} views`);
+  if (item.duration) parts.push(formatDuration(item.duration));
+  if (item.uploader) parts.push(item.uploader);
+  return parts.join(" · ");
+}
+
+function formatViews(views) {
+  if (views >= 1e9) return `${(views / 1e9).toFixed(1)}B`;
+  if (views >= 1e6) return `${(views / 1e6).toFixed(1)}M`;
+  if (views >= 1e3) return `${(views / 1e3).toFixed(1)}K`;
+  return String(views);
+}
+
+function formatDuration(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function runtimeText(seconds) {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  return `${minutes} min`;
+}
+
+function yearOf(unixSeconds) {
+  return new Date(unixSeconds * 1000).getUTCFullYear();
+}
+
+function isoDate(unixSeconds) {
+  return new Date(unixSeconds * 1000).toISOString();
+}
+
+function extractTitle(html) {
+  // Video pages have no <title>; the title is in the og:title meta tag.
+  const og =
+    html.match(/<meta[^>]+property="og:title"[^>]+content="([^"]*)"/i) ||
+    html.match(/<meta[^>]+content="([^"]*)"[^>]+property="og:title"/i);
+  if (og) return decodeEntities(og[1]).trim();
+  const match = html.match(/<title>([^<]*)<\/title>/i);
+  if (!match) return "";
+  return decodeEntities(match[1]).replace(/\s*\|\s*xHamster\s*$/i, "").trim();
+}
+
+function safeFileName(name) {
+  return String(name)
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80) || "video";
+}
+
+function decodeEntities(text) {
+  return String(text)
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+function safeDecode(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function stripJson(segment) {
+  return segment.endsWith(".json") ? segment.slice(0, -5) : segment;
+}
+
+function corsHeaders() {
+  return {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, HEAD, OPTIONS",
+    "access-control-allow-headers": "*",
+  };
+}
+
+function json(body, status = 200, maxAge = 0) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders(),
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": maxAge > 0 ? `public, max-age=${maxAge}` : "no-store",
+    },
+  });
+}
+
+function text(body) {
+  return new Response(body, {
+    status: 200,
+    headers: { ...corsHeaders(), "content-type": "text/plain; charset=utf-8" },
+  });
+}

@@ -1,0 +1,11 @@
+name = "xhamster-nuvio"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# GH_REPO and GH_BRANCH are filled in by the deploy workflow
+# (`--var GH_REPO:owner/repo --var GH_BRANCH:main`), or by hand:
+#   npx wrangler deploy --var GH_REPO:owner/repo --var GH_BRANCH:main
+[vars]
+GH_REPO = ""
+GH_BRANCH = "main"
