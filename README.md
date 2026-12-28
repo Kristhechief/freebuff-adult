@@ -6,7 +6,7 @@ A free Nuvio addon that shows xHamster catalogs and returns video sources for th
 - **Data:** a GitHub Actions workflow scrapes the listings every 15 minutes and commits them as JSON under `data/`. No video pages are fetched here.
 - **Click:** opening a catalog or a title reads only the stored JSON for that catalog or that title.
 - **Search:** Nuvio's search screen asks the `xh-search` catalog. The Worker filters the stored titles from the scraped catalogs by the words you type (they must start a word in the title). It never fetches search pages from the site. Opening a result resolves that one title only. Search needs at least one word of 2 or more letters that is not a common word like "the" or "and".
-- **Play:** the Cloudflare Worker resolves streams live for that one title only. Each available quality (144p up to 2160p) is returned as its own stream option. H.264 is used when available (plays on more devices), AV1 as fallback.
+- **Play:** the Cloudflare Worker resolves streams live for that one title only. Each available quality (144p up to 2160p) is returned as its own stream option. H.264 is used when available (plays on more devices), AV1 as fallback. xHamster answers requests from Cloudflare Worker IPs with 451/503, so the Worker reads the video page through **r.jina.ai** (a free reader service; needs a free Jina API key, see Setup) and falls back to **api.microlink.io** (no key, slower, about 50 reads/day shared by the Cloudflare IP pool). The stream files on `xhcdn.com` are fetched directly by the Worker.
 
 IDs: item `xh-video-<site id>` (example `xh-video-27965315`), catalog `xh-cat-<category>` / `xh-home`, search `xh-search`.
 
@@ -49,13 +49,14 @@ Catalog, search, meta and item IDs all start with `<site>`; the Worker uses that
 3. Open **Actions → Scrape catalogs → Run workflow** once. After about 2 minutes, `data/` has real catalogs. The schedule then keeps it fresh.
 4. In the Cloudflare dashboard (free plan), create an API token with the **Edit Cloudflare Workers** template. Note your Account ID.
 5. In GitHub: **Settings → Secrets and variables → Actions** → add `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
-6. Open **Actions → Deploy Worker → Run workflow**. The log prints the `https://xhamster-nuvio.<your-subdomain>.workers.dev` URL.
+6. Get a free Jina API key at `https://jina.ai/api-key/` (free tier: 10 million tokens, non-commercial use; one stream request uses about 200 tokens because the Worker asks only for the page's stream link and title). Add it as a third repository secret: `JINA_API_KEY`. The deploy workflow passes it to the Worker. Without this key streams usually come back empty, because the no-key fallback is rate-limited on Cloudflare's shared IPs.
+7. Open **Actions → Deploy Worker → Run workflow**. The log prints the `https://xhamster-nuvio.<your-subdomain>.workers.dev` URL.
 
-Local deploy instead of step 6:
+Local deploy instead of step 7:
 
 ```
 cd worker
-npx wrangler@4 deploy --var GH_REPO:<owner>/<repo> --var GH_BRANCH:main
+npx wrangler@4 deploy --var GH_REPO:<owner>/<repo> --var GH_BRANCH:main --var JINA_API_KEY:<your key>
 ```
 
 ## Install in Nuvio
@@ -80,7 +81,8 @@ curl http://127.0.0.1:8787/manifest.json
 ## Limits and risks
 
 - Stream links from the CDN expire after about 3 hours. The Worker resolves them at play time, so this does not matter in normal use.
-- Cloudflare free plan: 100k Worker requests/day and 10 ms CPU per request. Catalog, meta and search requests read one small JSON file each (the largest search shard is about 1 MB; most are a few KB). A stream request fetches one video page and two tiny playlists. If a very common search word fails on the free plan, the shard for that word is too big; split it or use a longer word.
+- Cloudflare free plan: 100k Worker requests/day and 10 ms CPU per request. Catalog, meta and search requests read one small JSON file each (the largest search shard is about 1 MB; most are a few KB). A stream request reads one small reader reply and two tiny playlists. If a very common search word fails on the free plan, the shard for that word is too big; split it or use a longer word.
+- Stream resolution depends on r.jina.ai (or the microlink fallback) reading the video page, because xHamster blocks Cloudflare Worker IPs. If Jina is down or the key runs out of tokens, streams come back empty; catalog, meta and search still work.
 - GitHub scheduled runs can start a few minutes late, and GitHub disables schedules in a repository with no activity for 60 days.
 - xHamster can block the GitHub runner IPs or change its page structure at any time. Check the scraper log if `data/` stops updating.
 - GitHub and Cloudflare may act against adult or scraping content under their terms. This addon is for personal use with content you have the right to access.

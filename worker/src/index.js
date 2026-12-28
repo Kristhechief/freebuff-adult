@@ -87,30 +87,6 @@ export default {
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
         return handleStream(env, stripJson(segments[2]));
       }
-      if (segments[0] === "debug" && segments[1] === "stream" && segments[2]) {
-        return handleDebugStream(env, stripJson(segments[2]), segments[3] || "");
-      }
-      if (segments[0] === "debug" && segments[1] === "fetch") {
-        const target = new URL(request.url).searchParams.get("url") || "";
-        if (!/^https:\/\//.test(target)) {
-          return json({ error: "https only" }, 400);
-        }
-        const response = await fetch(target, {
-          headers: { "User-Agent": PAGE_UA, "Accept-Language": "en-US,en;q=0.9", Accept: "text/html,application/xhtml+xml", "X-Return-Format": "html" },
-          redirect: "manual",
-        });
-        const body = await response.text();
-        return json({
-          url: target,
-          status: response.status,
-          location: response.headers.get("location"),
-          length: body.length,
-          m3u8: body.includes(".m3u8"),
-          masterUrl: extractMasterUrl(body),
-          initials: body.includes("window.initials"),
-          head: body.slice(0, 160),
-        });
-      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -292,55 +268,6 @@ async function handleStream(env, id) {
     },
   }));
   return json({ streams }, 200, 60);
-}
-
-// Temporary diagnostic for the stream resolver on the live Worker.
-async function handleDebugStream(env, id, host) {
-  const entry = await getIndexEntry(env, id);
-  if (!entry || !entry.p) return json({ error: "no entry" }, 404);
-  let pageUrl = entry.p;
-  if (/^[a-z0-9.-]+$/.test(host)) {
-    const parsed = new URL(pageUrl);
-    parsed.hostname = host;
-    pageUrl = parsed.href;
-  }
-  const out = { page: pageUrl };
-  try {
-    const response = await fetch(pageUrl, {
-      headers: {
-        "User-Agent": PAGE_UA,
-        "Accept-Language": "en-US,en;q=0.9",
-        Accept: "text/html,application/xhtml+xml",
-        Referer: "https://xhamster.com/",
-      },
-      redirect: "manual",
-    });
-    out.status = response.status;
-    out.location = response.headers.get("location");
-    out.server = response.headers.get("server");
-    const body = await response.text();
-    out.length = body.length;
-    out.m3u8 = body.includes(".m3u8");
-    out.tpl = body.includes("_TPL_");
-    out.initials = body.includes("window.initials");
-    out.cfRay = response.headers.get("cf-ray");
-    out.geoBlocked = body.includes("video-geo-blocked");
-    out.title = extractTitle(body);
-    const m3u8At = body.indexOf(".m3u8");
-    out.m3u8Snippet = m3u8At >= 0 ? body.slice(Math.max(0, m3u8At - 260), m3u8At + 120) : null;
-    const contentUrl = body.match(/"contentUrl"\s*:\s*"([^"]+)"/);
-    out.contentUrl = contentUrl ? contentUrl[1].slice(0, 200) : null;
-    out.head = body.slice(0, 200);
-    const masterUrl = extractMasterUrl(body);
-    out.masterUrl = masterUrl || null;
-    if (masterUrl) {
-      const playlist = await fetchPlaylist(masterUrl);
-      out.playlistOk = Boolean(playlist);
-    }
-  } catch (error) {
-    out.error = String((error && error.message) || error);
-  }
-  return json(out, 200, 0);
 }
 
 // ------------------------------------------------------- stream resolution
