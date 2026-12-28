@@ -225,10 +225,19 @@ def page_urls(catalog_url: str) -> list[str]:
 
 def get_category_catalogs() -> list[dict]:
     """Catalogs = every category on xhamster.com/categories, trending first."""
-    initials = extract_initials(fetch_html(CATEGORIES_URL))
-    popular = (initials.get("layoutPage") or {}).get("popular") or {}
+    html = fetch_html(CATEGORIES_URL)
+    initials = extract_initials(html)
+    layout = initials.get("layoutPage") or {}
+    popular = layout.get("popular") or {}
     trending = (popular.get("trending") or {}).get("items") or []
     if not trending:
+        # The page looked different. Log enough to tell a layout change from a
+        # block page: geo-blocked pages still contain window.initials.
+        log(f"DEBUG categories: html bytes={len(html)}")
+        log(f"DEBUG categories: geo-block markers: geo-blocked={'video-geo-blocked' in html} access-denied={'Access denied' in html}")
+        log(f"DEBUG categories: initials keys={list(initials.keys())[:25]}")
+        log(f"DEBUG categories: layoutPage keys={list(layout.keys())[:25]}")
+        log(f"DEBUG categories: popular keys={list(popular.keys())[:25]}")
         raise RuntimeError("trending section not found on categories page")
 
     groups = [trending]
