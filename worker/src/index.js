@@ -318,7 +318,13 @@ async function handleDebugStream(env, id, host) {
     out.tpl = body.includes("_TPL_");
     out.initials = body.includes("window.initials");
     out.cfRay = response.headers.get("cf-ray");
-    out.head = body.slice(0, 300);
+    out.geoBlocked = body.includes("video-geo-blocked");
+    out.title = extractTitle(body);
+    const m3u8At = body.indexOf(".m3u8");
+    out.m3u8Snippet = m3u8At >= 0 ? body.slice(Math.max(0, m3u8At - 260), m3u8At + 120) : null;
+    const contentUrl = body.match(/"contentUrl"\s*:\s*"([^"]+)"/);
+    out.contentUrl = contentUrl ? contentUrl[1].slice(0, 200) : null;
+    out.head = body.slice(0, 200);
     const masterUrl = extractMasterUrl(body);
     out.masterUrl = masterUrl || null;
     if (masterUrl) {
