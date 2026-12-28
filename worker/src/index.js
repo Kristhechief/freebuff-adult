@@ -133,6 +133,7 @@ async function dispatchScrape(env) {
 
 async function handleManifest(env) {
   const catalogs = await getCatalogs(env);
+  const home = catalogs.find((c) => c.id === "xh-home") || { id: "xh-home", name: "Home" };
   const manifest = {
     id: "community.xhamster.catalogs",
     version: "1.1.0",
@@ -145,22 +146,23 @@ async function handleManifest(env) {
       { name: "meta", types: ["movie"], idPrefixes: ["xh-video-"] },
       { name: "stream", types: ["movie"], idPrefixes: ["xh-video-"] },
     ],
+    // One catalog in Nuvio Discover, named after the site. Its genre filter
+    // lists the site categories, so Discover shows: Movies / xHamster / Anal.
+    // A genre is the plain category name ("Anal", "Mature", ...).
     catalogs: [
-      ...catalogs.map((catalog) => ({
+      {
         type: "movie",
-        id: catalog.id,
-        name: `xHamster · ${catalog.name}`,
-        // Every catalog offers the site categories as genre filters in Nuvio
-        // Discover. A genre is the plain category name ("Anal", "Mature", ...).
+        id: home.id,
+        name: "xHamster",
         extra: [{ name: "genre", options: genreOptions(catalogs) }, { name: "skip" }],
-      })),
+      },
       ...SEARCH_CATALOGS,
     ],
   };
   return json(manifest, 200, 300);
 }
 
-// Category names shown in the Discover genre dropdown (every catalog except Home).
+// Category names shown in the Discover genre dropdown (every category except Home).
 function genreOptions(catalogs) {
   return catalogs.filter((catalog) => catalog.id !== "xh-home").map((catalog) => catalog.name);
 }
