@@ -327,9 +327,10 @@ async function debugJina(env, pageUrl) {
   const out = {};
   const cases = [
     ["plain", pageUrl, {}],
-    ["no-cache", pageUrl, { "X-No-Cache": "true" }],
-    ["tol0", pageUrl, { "X-Cache-Tolerance": "0" }],
-    ["buster", pageUrl + (pageUrl.includes("?") ? "&" : "?") + "nc=" + Date.now(), {}],
+    ["engine-direct", pageUrl, { "X-Engine": "direct" }],
+    ["direct+nc", pageUrl, { "X-Engine": "direct", "X-No-Cache": "true" }],
+    ["timeout5", pageUrl, { "X-Timeout": "5" }],
+    ["nc+timeout5", pageUrl, { "X-No-Cache": "true", "X-Timeout": "5" }],
   ];
   for (const [label, target, extra] of cases) {
     const headers = {
