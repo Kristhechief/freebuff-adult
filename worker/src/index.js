@@ -85,10 +85,7 @@ export default {
         return handleMeta(env, stripJson(segments[2]));
       }
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
-        return handleStream(env, stripJson(segments[2]), url.searchParams.has("debug"));
-      }
-      if (segments.length === 1 && segments[0] === "debug-read") {
-        return debugRead(env, url.searchParams.get("url") || "");
+        return handleStream(env, stripJson(segments[2]));
       }
       return json({ error: "not found" }, 404);
     } catch (error) {
@@ -252,6 +249,20 @@ async function handleMeta(env, id) {
       break;
     }
   }
+  if (!item && (entry.t || entry.o)) {
+    // The title left every catalog page after the viewer loaded it: use the
+    // snapshot saved in the meta entry.
+    item = {
+      title: entry.t || "",
+      poster: entry.o || "",
+      background: entry.b || "",
+      created: entry.d || 0,
+      duration: entry.r || 0,
+      views: entry.v || 0,
+      uploader: entry.u || "",
+      pageURL: entry.p,
+    };
+  }
   if (!item) return json({ error: "not found" }, 404);
 
   const catalogs = await getCatalogs(env);
@@ -276,19 +287,17 @@ async function handleMeta(env, id) {
   return json({ meta }, 200, 300);
 }
 
-async function handleStream(env, id, debug) {
+async function handleStream(env, id) {
   if (!ID_RE.test(id)) return json({ streams: [] }, 200, 0);
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return json({ streams: [] }, 200, 0);
 
-  const page = await fetchVideoPage(entry.p, env, debug);
-  if (!page) return json(debug ? { streams: [], _debug: { page: null } } : { streams: [] }, 200, 0);
+  const page = await fetchVideoPage(entry.p, env);
+  if (!page) return json({ streams: [] }, 200, 0);
   const { html, masterUrl } = page;
 
-  const tVariants = Date.now();
   const variants = await getVariants(masterUrl);
-  const debugInfo = debug ? Object.assign({}, page._debug || {}, { variantsMs: Date.now() - tVariants, count: variants.length }) : null;
-  if (!variants.length) return json(debug ? { streams: [], _debug: debugInfo } : { streams: [] }, 200, 0);
+  if (!variants.length) return json({ streams: [] }, 200, 0);
 
   const pageTitle = extractTitle(html) || id;
   const streams = variants.map((variant) => ({
@@ -303,86 +312,29 @@ async function handleStream(env, id, debug) {
       },
     },
   }));
-    if (debug) return json({ streams, _debug: debugInfo }, 200, 0);
-  return json({ streams }, 200, 60);
+    return json({ streams }, 200, 60);
 
 }
 
 // ------------------------------------------------------- stream resolution
-
-// Temporary: report how each reader answers for one video page.
-async function debugRead(env, pageUrl) {
-  const key = (env && env.JINA_API_KEY) || "";
-  const out = {
-    key: {
-      length: key.length,
-      trimmedLength: key.trim().length,
-      hasInnerSpace: /\s/.test(key.trim()),
-      startsJina: key.trim().startsWith("jina_"),
-    },
-  };
-  const t0 = Date.now();
-  try {
-    const r = await fetch(pageUrl, {
-      headers: { "User-Agent": PAGE_UA, "Accept-Language": "en-US,en;q=0.9", Accept: "text/html,application/xhtml+xml", Referer: "https://xhamster.com/" },
-    });
-    const html = await r.text();
-    out.direct = { ms: Date.now() - t0, status: r.status, bytes: html.length, master: !!extractMasterUrl(html) };
-  } catch (e) {
-    out.direct = { ms: Date.now() - t0, error: String((e && e.message) || e) };
-  }
-  const t1 = Date.now();
-  try {
-    const headers = {
-      "X-Return-Format": "html",
-      "X-Target-Selector": 'link[rel="preload"], meta[property="og:title"]',
-      Accept: "text/html",
-    };
-    if (key) headers.Authorization = `Bearer ${key.trim()}`;
-    const r = await fetch(`https://r.jina.ai/${pageUrl}`, { headers });
-    const body = await r.text();
-    const jinaMaster = extractMasterUrl(body);
-    out.jina = { ms: Date.now() - t1, status: r.status, bytes: body.length, master: !!jinaMaster, head: body.slice(0, 200) };
-    if (jinaMaster) {
-      const t2 = Date.now();
-      try {
-        const variants = await getVariants(jinaMaster);
-        out.variants = { ms: Date.now() - t2, count: variants.length };
-      } catch (e) {
-        out.variants = { ms: Date.now() - t2, error: String((e && e.message) || e) };
-      }
-    }
-  } catch (e) {
-    out.jina = { ms: Date.now() - t1, error: String((e && e.message) || e) };
-  }
-  return json(out, 200);
-}
 
 // Fetch the video page and find the master playlist URL.
 // xHamster sometimes answers requests from Cloudflare Worker IPs (and its
 // mirror domains) with 451/503, so there is a reader fallback besides the
 // direct fetch. The stream files on xhcdn.com are not blocked and are fetched
 // by the Worker as usual.
-async function fetchVideoPage(pageUrl, env, debug) {
+async function fetchVideoPage(pageUrl, env) {
   const apiKey = (env && env.JINA_API_KEY) || "";
   if (apiKey) {
     // Use whichever answers first: the direct read (fast where xHamster does
     // not block the Worker IP) or r.jina.ai (about 1 s, works from anywhere).
-    const start = Date.now();
-    const marks = {};
-    const mark = (name) => (value) => {
-      marks[name] = Date.now() - start;
-      return value;
-    };
-    const page = await firstPage([
-      fetchDirectPage(pageUrl).then(mark("direct")),
+    return await firstPage([
+      fetchDirectPage(pageUrl),
       // r.jina.ai is normally fast, but it sometimes hangs for 15-20 s. Start a
       // second attempt when the first one is still pending after 2.5 s; the
       // first useful page wins.
-      hedge(() => fetchJinaPage(pageUrl, apiKey), 2500).then(mark("jina")),
+      hedge(() => fetchJinaPage(pageUrl, apiKey), 2500),
     ]);
-    if (page && debug) page._debug = Object.assign({ path: "race" }, marks);
-    return page;
   }
   const direct = await fetchDirectPage(pageUrl);
   if (direct) return direct;

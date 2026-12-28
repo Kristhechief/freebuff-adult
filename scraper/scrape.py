@@ -320,6 +320,19 @@ def meta_bucket(item_id: str) -> str:
     return match.group(1) if match else "xx"
 
 
+def meta_snapshot(item: dict) -> dict:
+    """Compact item fields, used when the title is no longer in any catalog."""
+    return {
+        "t": item.get("title") or "",
+        "o": item.get("poster") or "",
+        "b": item.get("background") or "",
+        "d": item.get("created") or 0,
+        "r": item.get("duration") or 0,
+        "v": item.get("views") or 0,
+        "u": item.get("uploader") or "",
+    }
+
+
 def search_keys(title: str) -> set[str]:
     """Search shard keys for a title: first two letters of each content word."""
     words = re.split(r"[^a-z0-9]+", (title or "").lower())
@@ -417,7 +430,24 @@ def main() -> int:
             entry = bucket.setdefault(item["id"], {"p": item["pageURL"], "c": []})
             if catalog["id"] not in entry["c"]:
                 entry["c"].append(catalog["id"])
+            # Save the snapshot once, when the title is first seen.
+            if "t" not in entry:
+                entry.update(meta_snapshot(item))
             search_items.setdefault(item["id"], item)
+
+    # The listings rotate fast: about 5% of the titles leave every catalog page
+    # between two runs. Keep their meta entries so a title that is still on the
+    # viewer's screen keeps its details and its stream lookup.
+    previous_meta_dir = META_DIR / SITE_PREFIX
+    if previous_meta_dir.exists():
+        for path in sorted(previous_meta_dir.glob("*.json")):
+            try:
+                previous = json.loads(path.read_text(encoding="utf-8")).get("items") or {}
+            except (OSError, ValueError):
+                continue
+            bucket = meta_shards.setdefault(path.stem, {})
+            for item_id, entry in previous.items():
+                bucket.setdefault(item_id, entry)
 
     # Remove catalog files that are no longer listed.
     if CATALOG_DIR.exists():
