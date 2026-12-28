@@ -87,6 +87,9 @@ export default {
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
         return handleStream(env, stripJson(segments[2]));
       }
+      if (segments.length === 1 && segments[0] === "debug-jina") {
+        return debugJina(env, url.searchParams.get("url") || "");
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -317,6 +320,38 @@ async function handleStream(env, id) {
 }
 
 // ------------------------------------------------------- stream resolution
+
+// Temporary: compare fresh-fetch options for r.jina.ai from this Worker.
+async function debugJina(env, pageUrl) {
+  const key = (env && env.JINA_API_KEY) || "";
+  const out = {};
+  const cases = [
+    ["plain", pageUrl, {}],
+    ["no-cache", pageUrl, { "X-No-Cache": "true" }],
+    ["tol0", pageUrl, { "X-Cache-Tolerance": "0" }],
+    ["buster", pageUrl + (pageUrl.includes("?") ? "&" : "?") + "nc=" + Date.now(), {}],
+  ];
+  for (const [label, target, extra] of cases) {
+    const headers = {
+      "X-Return-Format": "html",
+      "X-Target-Selector": 'link[rel="preload"], meta[property="og:title"]',
+      Accept: "text/html",
+      ...extra,
+    };
+    if (key) headers.Authorization = `Bearer ${key.trim()}`;
+    const t = Date.now();
+    try {
+      const r = await fetch(`https://r.jina.ai/${target}`, { headers });
+      const body = await r.text();
+      const m = extractMasterUrl(body);
+      const tok = m ? (m.match(/,(\d{10})\//) || [])[1] : null;
+      out[label] = { ms: Date.now() - t, status: r.status, bytes: body.length, master: m ? m.slice(0, 200) : null, tok };
+    } catch (e) {
+      out[label] = { ms: Date.now() - t, error: String((e && e.message) || e) };
+    }
+  }
+  return json(out, 200);
+}
 
 // Fetch the video page and find the master playlist URL.
 // xHamster sometimes answers requests from Cloudflare Worker IPs (and its
