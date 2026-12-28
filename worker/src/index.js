@@ -10,6 +10,7 @@ const DATA_CACHE_MS = 120000; // in-isolate cache for data/*.json
 const MAX_ITEMS_PER_RESPONSE = 200;
 const ID_RE = /^xh-video-\d+$/;
 const CATALOG_ID_RE = /^xh-[a-z0-9-]+$/;
+const SEARCH_CATALOG_RE = /^([a-z0-9]+)-search$/;
 
 // Used for the manifest when GitHub raw is unreachable, so the addon still loads.
 const FALLBACK_CATALOGS = [
@@ -26,6 +27,17 @@ const FALLBACK_CATALOGS = [
   ["xh-cat-asian", "Asian"],
   ["xh-cat-lesbian", "Lesbian"],
   ["xh-cat-creampie", "Creampie"],
+];
+
+// One search catalog per site. Nuvio's search screen sends
+// /catalog/movie/<id>/search=<query>.json to each of these.
+const SEARCH_CATALOGS = [
+  {
+    type: "movie",
+    id: "xh-search",
+    name: "Search",
+    extra: [{ name: "search", isRequired: true }, { name: "skip" }],
+  },
 ];
 
 const dataCache = new Map();
@@ -76,9 +88,9 @@ async function handleManifest(env) {
   const catalogs = await getCatalogs(env);
   const manifest = {
     id: "community.xhamster.catalogs",
-    version: "1.0.0",
+    version: "1.1.0",
     name: "xHamster",
-    description: "xHamster catalogs by trending category, with video sources in each available quality.",
+    description: "xHamster catalogs by trending category, plus title search, with video sources in each available quality.",
     types: ["movie"],
     idPrefixes: ["xh-video-"],
     resources: [
@@ -86,35 +98,86 @@ async function handleManifest(env) {
       { name: "meta", types: ["movie"], idPrefixes: ["xh-video-"] },
       { name: "stream", types: ["movie"], idPrefixes: ["xh-video-"] },
     ],
-    catalogs: catalogs.map((catalog) => ({
-      type: "movie",
-      id: catalog.id,
-      name: catalog.name,
-      extra: [{ name: "skip" }],
-    })),
+    catalogs: [
+      ...catalogs.map((catalog) => ({
+        type: "movie",
+        id: catalog.id,
+        name: catalog.name,
+        extra: [{ name: "skip" }],
+      })),
+      ...SEARCH_CATALOGS,
+    ],
   };
   return json(manifest, 200, 300);
 }
 
 async function handleCatalog(env, catalogId, extra) {
   if (!CATALOG_ID_RE.test(catalogId)) return json({ metas: [] }, 200, 0);
+  const searchMatch = catalogId.match(SEARCH_CATALOG_RE);
+  if (searchMatch) return handleSearch(env, searchMatch[1], extra);
+
   const catalog = await getCatalog(env, catalogId);
   if (!catalog || !Array.isArray(catalog.items)) return json({ metas: [] }, 200, 30);
 
   const { skip } = parseExtras(extra);
   const items = catalog.items.slice(skip, skip + MAX_ITEMS_PER_RESPONSE);
-  const metas = items.map((item) => ({
-    id: item.id,
-    type: "movie",
-    name: item.title,
-    poster: item.poster || undefined,
-    posterShape: "landscape",
-    background: item.background || undefined,
-    releaseInfo: item.created ? String(yearOf(item.created)) : undefined,
-    runtime: item.duration ? runtimeText(item.duration) : undefined,
-    description: summaryText(item),
-  }));
-  return json({ metas }, 200, 120);
+  return json({ metas: items.map(toMeta) }, 200, 120);
+}
+
+// Search reads the title index the scraper builds from the catalog data
+// (data/search/<site>.json). It never fetches pages from the site. Streams are
+// still resolved only when the user opens one result.
+async function handleSearch(env, site, extra) {
+  const { skip, search } = parseExtras(extra);
+  const query = (search || "").trim();
+  if (!query) return json({ metas: [] }, 200, 0);
+
+  const tokens = tokenize(query);
+  if (!tokens.length) return json({ metas: [] }, 200, 0);
+
+  const data = await getSearchData(env, site);
+  const items = (data && Array.isArray(data.items) && data.items) || [];
+  const wholeQuery = tokens.join(" ");
+  const scored = [];
+
+  for (const item of items) {
+    const title = (item && item.title) || "";
+    const titleTokens = tokenize(title);
+    if (!titleTokens.length) continue;
+
+    let score = 0;
+    let matches = true;
+    for (const token of tokens) {
+      let best = -1;
+      for (let i = 0; i < titleTokens.length; i += 1) {
+        if (!titleTokens[i].startsWith(token)) continue;
+        if (best === -1) {
+          best = i;
+          continue;
+        }
+        // Prefer a whole-word match over a prefix match, and an earlier word.
+        const whole = titleTokens[i] === token ? 2 : 1;
+        const known = titleTokens[best] === token ? 2 : 1;
+        if (whole > known) best = i;
+      }
+      if (best === -1) {
+        matches = false;
+        break;
+      }
+      score += titleTokens[best] === token ? 3 : 1;
+    }
+    if (!matches) continue;
+
+    const lower = title.toLowerCase();
+    if (lower === query.toLowerCase()) score += 100;
+    else if (lower.includes(wholeQuery)) score += 20;
+    else if (lower.startsWith(wholeQuery)) score += 10;
+    scored.push({ item, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score || (b.item.views || 0) - (a.item.views || 0));
+  const metas = scored.slice(skip, skip + MAX_ITEMS_PER_RESPONSE).map((entry) => toMeta(entry.item));
+  return json({ metas }, 200, 60);
 }
 
 async function handleMeta(env, id) {
@@ -333,6 +396,14 @@ async function getCatalog(env, catalogId) {
   }
 }
 
+async function getSearchData(env, site) {
+  try {
+    return await fetchData(env, `search/${site}.json`);
+  } catch {
+    return null;
+  }
+}
+
 async function getIndexEntry(env, id) {
   try {
     const index = await fetchData(env, "index.json");
@@ -344,18 +415,46 @@ async function getIndexEntry(env, id) {
 
 // ------------------------------------------------------------------ helpers
 
+function toMeta(item) {
+  return {
+    id: item.id,
+    type: "movie",
+    name: item.title,
+    poster: item.poster || undefined,
+    posterShape: "landscape",
+    background: item.background || undefined,
+    releaseInfo: item.created ? String(yearOf(item.created)) : undefined,
+    runtime: item.duration ? runtimeText(item.duration) : undefined,
+    description: summaryText(item),
+  };
+}
+
+function tokenize(value) {
+  return String(value || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
 function parseExtras(extra) {
   let skip = 0;
+  let search = "";
   if (extra) {
     for (const part of extra.split("&")) {
-      const [rawKey, rawValue = ""] = part.split("=");
+      const eq = part.indexOf("=");
+      const rawKey = eq === -1 ? part : part.slice(0, eq);
+      const rawValue = eq === -1 ? "" : part.slice(eq + 1);
       if (safeDecode(rawKey) === "skip") {
         const parsed = parseInt(safeDecode(rawValue), 10);
         if (Number.isFinite(parsed) && parsed > 0) skip = parsed;
+      } else if (safeDecode(rawKey) === "search") {
+        search = safeDecode(rawValue.replace(/\+/g, " "));
       }
     }
   }
-  return { skip };
+  return { skip, search };
 }
 
 function summaryText(item) {

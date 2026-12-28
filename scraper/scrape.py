@@ -5,6 +5,7 @@ Data layout (committed by the GitHub Actions workflow):
   data/catalogs.json         list of catalogs: id, name, url, count
   data/catalog/<id>.json     one catalog: {id, name, items: [...]}
   data/index.json            item id -> {p: pageURL, c: [catalog ids]}
+  data/search/<site>.json    unique videos for title search: {site, items: [...]}
 
 Every catalog fetches page 1 and page 2 of its listing. Video pages are NOT
 fetched here. Streams are resolved later, only for the title the user clicks.
@@ -32,6 +33,8 @@ TIMEOUT = 25
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 CATALOG_DIR = DATA / "catalog"
+SEARCH_DIR = DATA / "search"
+SITE_PREFIX = "xh"
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -289,6 +292,7 @@ def main() -> int:
 
     output_catalogs = []
     index_items: dict[str, dict] = {}
+    search_items: dict[str, dict] = {}
     kept_ids: set[str] = set()
 
     for catalog in catalogs:
@@ -316,6 +320,7 @@ def main() -> int:
             entry = index_items.setdefault(item["id"], {"p": item["pageURL"], "c": []})
             if catalog["id"] not in entry["c"]:
                 entry["c"].append(catalog["id"])
+            search_items.setdefault(item["id"], item)
 
     # Remove catalog files that are no longer listed.
     if CATALOG_DIR.exists():
@@ -326,6 +331,10 @@ def main() -> int:
 
     write_if_changed(DATA / "catalogs.json", output_catalogs)
     write_if_changed(DATA / "index.json", {"items": index_items})
+    write_if_changed(
+        SEARCH_DIR / f"{SITE_PREFIX}.json",
+        {"site": SITE, "items": list(search_items.values())},
+    )
 
     total = sum(c["count"] for c in output_catalogs)
     log(
