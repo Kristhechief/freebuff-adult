@@ -2,8 +2,9 @@ name: Scrape catalogs
 
 on:
   schedule:
-    # Every 15 minutes. GitHub can start scheduled runs a few minutes late.
-    - cron: "*/15 * * * *"
+    # Every 15 minutes, at off-peak minutes. GitHub can start scheduled runs a
+    # few minutes late and drops runs under load at the top of the hour.
+    - cron: "4,19,34,49 * * * *"
   workflow_dispatch:
 
 permissions:
