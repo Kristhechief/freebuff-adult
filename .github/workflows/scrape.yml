@@ -40,5 +40,15 @@ jobs:
             echo "No data changes"
           else
             git commit -m "Update catalog data"
-            git push
+            # The Worker also commits to data/ (stream URL cache), so the branch
+            # may have moved since checkout. Rebase and try again.
+            pushed=0
+            for attempt in 1 2 3; do
+              if git pull --rebase origin main && git push; then
+                pushed=1
+                break
+              fi
+              sleep 5
+            done
+            [ "$pushed" = 1 ]
           fi

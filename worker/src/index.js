@@ -14,6 +14,10 @@ const CATALOG_ID_RE = /^xh-[a-z0-9-]+$/;
 const SEARCH_CATALOG_RE = /^([a-z0-9]+)-search$/;
 const ID_PARTS_RE = /^([a-z0-9]+)-video-(\d+)$/;
 const SEARCH_KEY_LEN = 2;
+// Do not serve a cached stream URL that expires within this many seconds.
+const STREAM_CACHE_MARGIN_S = 300;
+// Files bigger than this are not returned inline by the GitHub contents API.
+const GH_CONTENTS_MAX_CHARS = 1000000;
 // Must stay the same as STOP_WORDS in scraper/scrape.py.
 const STOP_WORDS = new Set(
   (
@@ -55,7 +59,7 @@ const SEARCH_CATALOGS = [
 const dataCache = new Map();
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       if (request.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: corsHeaders() });
@@ -85,7 +89,7 @@ export default {
         return handleMeta(env, stripJson(segments[2]));
       }
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
-        return handleStream(env, stripJson(segments[2]));
+        return handleStream(env, stripJson(segments[2]), ctx);
       }
       return json({ error: "not found" }, 404);
     } catch (error) {
@@ -287,8 +291,18 @@ async function handleMeta(env, id) {
   return json({ meta }, 200, 300);
 }
 
-async function handleStream(env, id) {
+async function handleStream(env, id, ctx) {
   if (!ID_RE.test(id)) return json({ streams: [] }, 200, 0);
+  const now = Math.floor(Date.now() / 1000);
+
+  // Fast path: stream URLs that were resolved before and are still valid
+  // (they are saved in data/streams/<site>/<bucket>.json in the GitHub repo).
+  const cached = await getStreamCache(env, id);
+  const cachedVariants = variantsFromCache(cached, now);
+  if (cachedVariants.length) {
+    return json({ streams: streamsFromVariants(cachedVariants, cached.t || id) }, 200, 0);
+  }
+
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return json({ streams: [] }, 200, 0);
 
@@ -299,21 +313,161 @@ async function handleStream(env, id) {
   const variants = await getVariants(masterUrl);
   if (!variants.length) return json({ streams: [] }, 200, 0);
 
-  const pageTitle = extractTitle(html) || id;
-  const streams = variants.map((variant) => ({
+  const pageTitle = extractTitle(html) || (cached && cached.t) || id;
+  const streams = streamsFromVariants(variants, pageTitle);
+
+  // Save the resolved URLs to the GitHub cache for the next click.
+  const expiry = Math.min(...variants.map((variant) => signedUrlExpiry(variant.url) || 0).filter(Boolean));
+  if (Number.isFinite(expiry) && expiry > now + STREAM_CACHE_MARGIN_S) {
+    const entryToSave = {
+      t: pageTitle,
+      x: expiry,
+      v: variants.map((variant) => [variant.height, variant.codec, variant.url]),
+    };
+    const task = saveStreamCache(env, id, entryToSave);
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+    else await task;
+  }
+  return json({ streams }, 200, 0);
+}
+
+function streamsFromVariants(variants, title) {
+  const fileName = safeFileName(title);
+  return variants.map((variant) => ({
     name: "xHamster",
     title: `${variant.height}p · ${variant.codec}`,
     url: variant.url,
     behaviorHints: {
       bingeGroup: `xhamster-${variant.codec}-${variant.height}p`,
-      filename: `${safeFileName(pageTitle)}.${variant.height}p.mp4`,
+      filename: `${fileName}.${variant.height}p.mp4`,
       proxyHeaders: {
         request: { Referer: "https://xhamster.com/", Origin: "https://xhamster.com" },
       },
     },
   }));
-    return json({ streams }, 200, 60);
+}
 
+// xhcdn URLs carry their expiry as ",<10-digit unix time>/" in the path.
+function signedUrlExpiry(url) {
+  const match = String(url || "").match(/,(\d{10})\//);
+  return match ? Number(match[1]) : 0;
+}
+
+function variantsFromCache(entry, now) {
+  if (!entry || typeof entry.x !== "number" || entry.x <= now + STREAM_CACHE_MARGIN_S) return [];
+  if (!Array.isArray(entry.v)) return [];
+  const variants = [];
+  for (const row of entry.v) {
+    if (!Array.isArray(row) || row.length < 3) continue;
+    const height = Number(row[0]);
+    if (!height || typeof row[2] !== "string" || !row[2]) continue;
+    variants.push({ height, codec: String(row[1] || "H.264"), url: row[2] });
+  }
+  return variants;
+}
+
+// Cache shard: data/streams/<site>/<last two digits>.json
+function streamShardInfo(env, id) {
+  const parts = id.match(ID_PARTS_RE);
+  if (!parts) return null;
+  const digits = parts[2];
+  if (digits.length < 2) return null;
+  return { site: parts[1], bucket: digits.slice(-2) };
+}
+
+async function getStreamCache(env, id) {
+  const info = streamShardInfo(env, id);
+  if (!info) return null;
+  try {
+    const shard = await fetchData(env, `streams/${info.site}/${info.bucket}.json`);
+    return (shard && shard.items && shard.items[id]) || null;
+  } catch {
+    return null;
+  }
+}
+
+// Save one resolved stream entry in the GitHub repo (data/streams/...). Uses the
+// GH_DISPATCH_TOKEN secret, which needs "Contents: read and write". Without a
+// token, or when GitHub refuses, this is a silent no-op.
+async function saveStreamCache(env, id, entry) {
+  const token = env.GH_DISPATCH_TOKEN;
+  const info = streamShardInfo(env, id);
+  if (!token || !env.GH_REPO || !info) return;
+  const branch = env.GH_BRANCH || "main";
+  const path = `data/streams/${info.site}/${info.bucket}.json`;
+  const apiUrl = `https://api.github.com/repos/${env.GH_REPO}/contents/${path}`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "User-Agent": "xhamster-nuvio-addon",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  const dataUrl = `${dataBase(env)}/streams/${info.site}/${info.bucket}.json`;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      // Read the current shard and its sha (needed for the update).
+      const current = await fetch(`${apiUrl}?ref=${encodeURIComponent(branch)}`, { headers });
+      let sha;
+      let shard = { items: {} };
+      if (current.ok) {
+        const body = await current.json();
+        sha = body.sha;
+        if (typeof body.content !== "string") return; // too big to read reliably: do not overwrite it
+        const text = decodeBase64Utf8(body.content);
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed.items === "object" && parsed.items) shard = parsed;
+        } catch {
+          shard = { items: {} };
+        }
+      } else if (current.status !== 404) {
+        return; // 403 (token has no contents write), 5xx: try again on the next click
+      }
+
+      const existing = shard.items[id];
+      // Never overwrite a fresher entry with an older one.
+      if (existing && typeof existing.x === "number" && existing.x >= entry.x) return;
+      shard.items[id] = entry;
+
+      const payload = {
+        message: `Cache streams for ${id}`,
+        content: encodeBase64Utf8(JSON.stringify(shard) + "\n"),
+        branch,
+      };
+      if (sha) payload.sha = sha;
+      const put = await fetch(apiUrl, {
+        method: "PUT",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (put.ok) {
+        dataCache.set(dataUrl, { data: shard, expires: Date.now() + DATA_CACHE_MS });
+        return;
+      }
+      // 409/422 = the file changed while we read it (scrape or another click).
+      if (put.status !== 409 && put.status !== 422) return;
+    } catch {
+      // Network error: try again.
+    }
+  }
+}
+
+function encodeBase64Utf8(value) {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function decodeBase64Utf8(value) {
+  const binary = atob(String(value).replace(/\s+/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
 }
 
 // ------------------------------------------------------- stream resolution
