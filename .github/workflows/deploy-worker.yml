@@ -29,9 +29,13 @@ jobs:
       # The Worker cron trigger uses this token to start "Scrape catalogs".
       # Optional: skipped when the repository secret is not set.
       - name: Set Worker secret GH_DISPATCH_TOKEN
-        if: ${{ secrets.GH_DISPATCH_TOKEN != '' }}
         working-directory: worker
-        run: printf '%s' "$GH_DISPATCH_TOKEN" | npx --yes wrangler@4 secret put GH_DISPATCH_TOKEN
+        run: |
+          if [ -n "$GH_DISPATCH_TOKEN" ]; then
+            printf '%s' "$GH_DISPATCH_TOKEN" | npx --yes wrangler@4 secret put GH_DISPATCH_TOKEN
+          else
+            echo "GH_DISPATCH_TOKEN secret not set; skipping"
+          fi
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
