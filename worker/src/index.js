@@ -90,6 +90,27 @@ export default {
       if (segments[0] === "debug" && segments[1] === "stream" && segments[2]) {
         return handleDebugStream(env, stripJson(segments[2]), segments[3] || "");
       }
+      if (segments[0] === "debug" && segments[1] === "fetch") {
+        const target = new URL(request.url).searchParams.get("url") || "";
+        if (!/^https:\/\/([a-z0-9-]+\.)*xhamster\.(com|desi)\//.test(target)) {
+          return json({ error: "host not allowed" }, 400);
+        }
+        const response = await fetch(target, {
+          headers: { "User-Agent": PAGE_UA, "Accept-Language": "en-US,en;q=0.9", Accept: "text/html,application/xhtml+xml" },
+          redirect: "manual",
+        });
+        const body = await response.text();
+        return json({
+          url: target,
+          status: response.status,
+          location: response.headers.get("location"),
+          length: body.length,
+          geoBlocked: body.includes("video-geo-blocked"),
+          m3u8: body.includes(".m3u8"),
+          initials: body.includes("window.initials"),
+          head: body.slice(0, 160),
+        });
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
