@@ -92,7 +92,38 @@ export default {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
     }
   },
+
+  // Cron trigger (see [triggers] in wrangler.toml): start the GitHub Actions
+  // scrape. GitHub's built-in schedule did not fire for this repository.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(dispatchScrape(env));
+  },
 };
+
+// Ask GitHub to run .github/workflows/scrape.yml on the data branch.
+// Uses the Worker secret GH_DISPATCH_TOKEN (fine-grained GitHub token with
+// "Actions: read and write" on this repository). Without the secret this is a
+// no-op, so a missing secret never breaks the addon.
+async function dispatchScrape(env) {
+  if (!env.GH_DISPATCH_TOKEN || !env.GH_REPO) return;
+  try {
+    await fetch(
+      `https://api.github.com/repos/${env.GH_REPO}/actions/workflows/scrape.yml/dispatches`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.GH_DISPATCH_TOKEN}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "xhamster-nuvio-addon",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ref: env.GH_BRANCH || "main" }),
+      }
+    );
+  } catch {
+    // Next cron tick tries again.
+  }
+}
 
 // ---------------------------------------------------------------- handlers
 

@@ -9,3 +9,9 @@ workers_dev = true
 [vars]
 GH_REPO = ""
 GH_BRANCH = "main"
+
+# Cron trigger: asks GitHub to run the "Scrape catalogs" workflow. GitHub's own
+# schedule did not fire in this repository, so the Worker starts the scrape.
+# Needs the Worker secret GH_DISPATCH_TOKEN (GitHub token with Actions: write).
+[triggers]
+crons = ["4,19,34,49 * * * *"]
