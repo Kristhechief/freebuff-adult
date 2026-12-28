@@ -337,7 +337,17 @@ async function debugRead(env, pageUrl) {
     if (key) headers.Authorization = `Bearer ${key.trim()}`;
     const r = await fetch(`https://r.jina.ai/${pageUrl}`, { headers });
     const body = await r.text();
-    out.jina = { ms: Date.now() - t1, status: r.status, bytes: body.length, master: !!extractMasterUrl(body), head: body.slice(0, 200) };
+    const jinaMaster = extractMasterUrl(body);
+    out.jina = { ms: Date.now() - t1, status: r.status, bytes: body.length, master: !!jinaMaster, head: body.slice(0, 200) };
+    if (jinaMaster) {
+      const t2 = Date.now();
+      try {
+        const variants = await getVariants(jinaMaster);
+        out.variants = { ms: Date.now() - t2, count: variants.length };
+      } catch (e) {
+        out.variants = { ms: Date.now() - t2, error: String((e && e.message) || e) };
+      }
+    }
   } catch (e) {
     out.jina = { ms: Date.now() - t1, error: String((e && e.message) || e) };
   }
