@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -225,19 +226,26 @@ def page_urls(catalog_url: str) -> list[str]:
 
 def get_category_catalogs() -> list[dict]:
     """Catalogs = every category on xhamster.com/categories, trending first."""
-    html = fetch_html(CATEGORIES_URL)
-    initials = extract_initials(html)
-    layout = initials.get("layoutPage") or {}
-    popular = layout.get("popular") or {}
-    trending = (popular.get("trending") or {}).get("items") or []
+    # xHamster sometimes answers a datacenter IP (for example a GitHub runner)
+    # with a block page that still contains window.initials but no categories.
+    # Try a few times before giving up.
+    popular: dict = {}
+    trending: list = []
+    for attempt in range(1, 4):
+        html = fetch_html(CATEGORIES_URL)
+        initials = extract_initials(html)
+        layout = initials.get("layoutPage") or {}
+        popular = layout.get("popular") or {}
+        trending = (popular.get("trending") or {}).get("items") or []
+        if trending:
+            break
+        log(
+            f"WARN categories page without trending section (attempt {attempt}/3): "
+            f"html bytes={len(html)}, geo-blocked={'video-geo-blocked' in html}"
+        )
+        if attempt < 3:
+            time.sleep(15)
     if not trending:
-        # The page looked different. Log enough to tell a layout change from a
-        # block page: geo-blocked pages still contain window.initials.
-        log(f"DEBUG categories: html bytes={len(html)}")
-        log(f"DEBUG categories: geo-block markers: geo-blocked={'video-geo-blocked' in html} access-denied={'Access denied' in html}")
-        log(f"DEBUG categories: initials keys={list(initials.keys())[:25]}")
-        log(f"DEBUG categories: layoutPage keys={list(layout.keys())[:25]}")
-        log(f"DEBUG categories: popular keys={list(popular.keys())[:25]}")
         raise RuntimeError("trending section not found on categories page")
 
     groups = [trending]
