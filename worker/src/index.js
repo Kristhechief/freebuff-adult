@@ -85,7 +85,7 @@ export default {
         return handleMeta(env, stripJson(segments[2]));
       }
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
-        return handleStream(env, stripJson(segments[2]));
+        return handleStream(env, stripJson(segments[2]), url.searchParams.has("debug"));
       }
       if (segments.length === 1 && segments[0] === "debug-read") {
         return debugRead(env, url.searchParams.get("url") || "");
@@ -276,7 +276,7 @@ async function handleMeta(env, id) {
   return json({ meta }, 200, 300);
 }
 
-async function handleStream(env, id) {
+async function handleStream(env, id, debug) {
   if (!ID_RE.test(id)) return json({ streams: [] }, 200, 0);
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return json({ streams: [] }, 200, 0);
@@ -285,8 +285,10 @@ async function handleStream(env, id) {
   if (!page) return json({ streams: [] }, 200, 0);
   const { html, masterUrl } = page;
 
+  const tVariants = Date.now();
   const variants = await getVariants(masterUrl);
-  if (!variants.length) return json({ streams: [] }, 200, 0);
+  const debugInfo = debug ? Object.assign({}, page._debug || {}, { variantsMs: Date.now() - tVariants, count: variants.length }) : null;
+  if (!variants.length) return json(debug ? { streams: [], _debug: debugInfo } : { streams: [] }, 200, 0);
 
   const pageTitle = extractTitle(html) || id;
   const streams = variants.map((variant) => ({
@@ -301,7 +303,9 @@ async function handleStream(env, id) {
       },
     },
   }));
+    if (debug) return json({ streams, _debug: debugInfo }, 200, 0);
   return json({ streams }, 200, 60);
+
 }
 
 // ------------------------------------------------------- stream resolution
@@ -359,12 +363,23 @@ async function debugRead(env, pageUrl) {
 // mirror domains) with 451/503, so there is a reader fallback besides the
 // direct fetch. The stream files on xhcdn.com are not blocked and are fetched
 // by the Worker as usual.
-async function fetchVideoPage(pageUrl, env) {
+async function fetchVideoPage(pageUrl, env, debug) {
   const apiKey = (env && env.JINA_API_KEY) || "";
   if (apiKey) {
     // Use whichever answers first: the direct read (fast where xHamster does
     // not block the Worker IP) or r.jina.ai (about 1 s, works from anywhere).
-    return await firstPage([fetchDirectPage(pageUrl), fetchJinaPage(pageUrl, apiKey)]);
+    const start = Date.now();
+    const marks = {};
+    const mark = (name) => (value) => {
+      marks[name] = Date.now() - start;
+      return value;
+    };
+    const page = await firstPage([
+      fetchDirectPage(pageUrl).then(mark("direct")),
+      fetchJinaPage(pageUrl, apiKey).then(mark("jina")),
+    ]);
+    if (page && debug) page._debug = Object.assign({ path: "race" }, marks);
+    return page;
   }
   const direct = await fetchDirectPage(pageUrl);
   if (direct) return direct;
