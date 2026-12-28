@@ -92,11 +92,11 @@ export default {
       }
       if (segments[0] === "debug" && segments[1] === "fetch") {
         const target = new URL(request.url).searchParams.get("url") || "";
-        if (!/^https:\/\/([a-z0-9-]+\.)*xhamster\.(com|desi)\//.test(target)) {
+        if (!/^https:\/\/(([a-z0-9-]+\.)*(xhamster\.(com|desi)|xhcdn\.com)|r\.jina\.ai)\//.test(target)) {
           return json({ error: "host not allowed" }, 400);
         }
         const response = await fetch(target, {
-          headers: { "User-Agent": PAGE_UA, "Accept-Language": "en-US,en;q=0.9", Accept: "text/html,application/xhtml+xml" },
+          headers: { "User-Agent": PAGE_UA, "Accept-Language": "en-US,en;q=0.9", Accept: "text/html,application/xhtml+xml", "X-Return-Format": "html" },
           redirect: "manual",
         });
         const body = await response.text();
@@ -105,8 +105,8 @@ export default {
           status: response.status,
           location: response.headers.get("location"),
           length: body.length,
-          geoBlocked: body.includes("video-geo-blocked"),
           m3u8: body.includes(".m3u8"),
+          masterUrl: extractMasterUrl(body),
           initials: body.includes("window.initials"),
           head: body.slice(0, 160),
         });
@@ -271,24 +271,9 @@ async function handleStream(env, id) {
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return json({ streams: [] }, 200, 0);
 
-  let html;
-  try {
-    const page = await fetch(entry.p, {
-      headers: {
-        "User-Agent": PAGE_UA,
-        "Accept-Language": "en-US,en;q=0.9",
-        Accept: "text/html,application/xhtml+xml",
-        Referer: "https://xhamster.com/",
-      },
-    });
-    if (!page.ok) return json({ streams: [] }, 200, 0);
-    html = await page.text();
-  } catch {
-    return json({ streams: [] }, 200, 0);
-  }
-
-  const masterUrl = extractMasterUrl(html);
-  if (!masterUrl) return json({ streams: [] }, 200, 0);
+  const page = await fetchVideoPage(entry.p);
+  if (!page) return json({ streams: [] }, 200, 0);
+  const { html, masterUrl } = page;
 
   const variants = await getVariants(masterUrl);
   if (!variants.length) return json({ streams: [] }, 200, 0);
@@ -359,6 +344,41 @@ async function handleDebugStream(env, id, host) {
 }
 
 // ------------------------------------------------------- stream resolution
+
+// Fetch the video page and find the master playlist URL.
+// xHamster answers requests from Cloudflare Worker IPs with 503, so when the
+// direct fetch fails we read the page through r.jina.ai (a free reader
+// service) and ask it for the raw HTML.
+async function fetchVideoPage(pageUrl) {
+  const directHeaders = {
+    "User-Agent": PAGE_UA,
+    "Accept-Language": "en-US,en;q=0.9",
+    Accept: "text/html,application/xhtml+xml",
+    Referer: "https://xhamster.com/",
+  };
+  try {
+    const page = await fetch(pageUrl, { headers: directHeaders });
+    if (page.ok) {
+      const html = await page.text();
+      const masterUrl = extractMasterUrl(html);
+      if (masterUrl) return { html, masterUrl };
+    }
+  } catch {
+    // fall through to the reader service
+  }
+  try {
+    const response = await fetch(`https://r.jina.ai/${pageUrl}`, {
+      headers: { ...directHeaders, "X-Return-Format": "html" },
+    });
+    if (!response.ok) return null;
+    const html = await response.text();
+    const masterUrl = extractMasterUrl(html);
+    if (masterUrl) return { html, masterUrl };
+  } catch {
+    // fall through
+  }
+  return null;
+}
 
 function extractMasterUrl(html) {
   const preload = html.match(
