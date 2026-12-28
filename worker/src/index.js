@@ -92,7 +92,7 @@ export default {
       }
       if (segments[0] === "debug" && segments[1] === "fetch") {
         const target = new URL(request.url).searchParams.get("url") || "";
-        if (!/^https:\/\/(([a-z0-9-]+\.)*(xhamster\.(com|desi)|xhamster[23]\.com|xhcdn\.com)|r\.jina\.ai)\//.test(target)) {
+        if (!/^https:\/\/(([a-z0-9-]+\.)*(xhamster[0-9]*\.(com|desi)|xhopen\.com|xhcdn\.com)|r\.jina\.ai)\//.test(target)) {
           return json({ error: "host not allowed" }, 400);
         }
         const response = await fetch(target, {
