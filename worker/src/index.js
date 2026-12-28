@@ -150,7 +150,9 @@ async function handleManifest(env) {
         type: "movie",
         id: catalog.id,
         name: `xHamster · ${catalog.name}`,
-        extra: [{ name: "skip" }],
+        // Every catalog offers the site categories as genre filters in Nuvio
+        // Discover. A genre is the plain category name ("Anal", "Mature", ...).
+        extra: [{ name: "genre", options: genreOptions(catalogs) }, { name: "skip" }],
       })),
       ...SEARCH_CATALOGS,
     ],
@@ -158,15 +160,30 @@ async function handleManifest(env) {
   return json(manifest, 200, 300);
 }
 
+// Category names shown in the Discover genre dropdown (every catalog except Home).
+function genreOptions(catalogs) {
+  return catalogs.filter((catalog) => catalog.id !== "xh-home").map((catalog) => catalog.name);
+}
+
 async function handleCatalog(env, catalogId, extra) {
   if (!CATALOG_ID_RE.test(catalogId)) return json({ metas: [] }, 200, 0);
   const searchMatch = catalogId.match(SEARCH_CATALOG_RE);
   if (searchMatch) return handleSearch(env, searchMatch[1], extra);
 
-  const catalog = await getCatalog(env, catalogId);
+  const { skip, genre } = parseExtras(extra);
+  let catalog = await getCatalog(env, catalogId);
+  if (genre) {
+    // A genre filter is a site category: serve that category's catalog instead.
+    const catalogs = await getCatalogs(env);
+    const wanted = genre.toLowerCase();
+    const match = catalogs.find(
+      (c) => c.id !== "xh-home" && String(c.name || "").toLowerCase() === wanted
+    );
+    if (match) catalog = await getCatalog(env, match.id);
+    else return json({ metas: [] }, 200, 0);
+  }
   if (!catalog || !Array.isArray(catalog.items)) return json({ metas: [] }, 200, 30);
 
-  const { skip } = parseExtras(extra);
   const items = catalog.items.slice(skip, skip + MAX_ITEMS_PER_RESPONSE);
   return json({ metas: items.map(toMeta) }, 200, 120);
 }
@@ -807,6 +824,7 @@ function tokenize(value) {
 function parseExtras(extra) {
   let skip = 0;
   let search = "";
+  let genre = "";
   if (extra) {
     for (const part of extra.split("&")) {
       const eq = part.indexOf("=");
@@ -817,10 +835,12 @@ function parseExtras(extra) {
         if (Number.isFinite(parsed) && parsed > 0) skip = parsed;
       } else if (safeDecode(rawKey) === "search") {
         search = safeDecode(rawValue.replace(/\+/g, " "));
+      } else if (safeDecode(rawKey) === "genre") {
+        genre = safeDecode(rawValue.replace(/\+/g, " ")).trim();
       }
     }
   }
-  return { skip, search };
+  return { skip, search, genre };
 }
 
 function summaryText(item) {
