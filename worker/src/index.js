@@ -87,6 +87,9 @@ export default {
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
         return handleStream(env, stripJson(segments[2]));
       }
+      if (segments.length === 1 && segments[0] === "debug-read") {
+        return debugRead(env, url.searchParams.get("url") || "");
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -302,6 +305,44 @@ async function handleStream(env, id) {
 }
 
 // ------------------------------------------------------- stream resolution
+
+// Temporary: report how each reader answers for one video page.
+async function debugRead(env, pageUrl) {
+  const key = (env && env.JINA_API_KEY) || "";
+  const out = {
+    key: {
+      length: key.length,
+      trimmedLength: key.trim().length,
+      hasInnerSpace: /\s/.test(key.trim()),
+      startsJina: key.trim().startsWith("jina_"),
+    },
+  };
+  const t0 = Date.now();
+  try {
+    const r = await fetch(pageUrl, {
+      headers: { "User-Agent": PAGE_UA, "Accept-Language": "en-US,en;q=0.9", Accept: "text/html,application/xhtml+xml", Referer: "https://xhamster.com/" },
+    });
+    const html = await r.text();
+    out.direct = { ms: Date.now() - t0, status: r.status, bytes: html.length, master: !!extractMasterUrl(html) };
+  } catch (e) {
+    out.direct = { ms: Date.now() - t0, error: String((e && e.message) || e) };
+  }
+  const t1 = Date.now();
+  try {
+    const headers = {
+      "X-Return-Format": "html",
+      "X-Target-Selector": 'link[rel="preload"], meta[property="og:title"]',
+      Accept: "text/html",
+    };
+    if (key) headers.Authorization = `Bearer ${key.trim()}`;
+    const r = await fetch(`https://r.jina.ai/${pageUrl}`, { headers });
+    const body = await r.text();
+    out.jina = { ms: Date.now() - t1, status: r.status, bytes: body.length, master: !!extractMasterUrl(body), head: body.slice(0, 200) };
+  } catch (e) {
+    out.jina = { ms: Date.now() - t1, error: String((e && e.message) || e) };
+  }
+  return json(out, 200);
+}
 
 // Fetch the video page and find the master playlist URL.
 // xHamster sometimes answers requests from Cloudflare Worker IPs (and its
