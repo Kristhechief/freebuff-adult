@@ -224,6 +224,22 @@ def page_urls(catalog_url: str) -> list[str]:
     return urls
 
 
+def saved_category_catalogs() -> list[dict]:
+    """Category catalogs from the last good run (data/catalogs.json)."""
+    try:
+        saved = json.loads((DATA / "catalogs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    catalogs = []
+    for entry in saved:
+        if not isinstance(entry, dict):
+            continue
+        catalog_id, name, url = entry.get("id"), entry.get("name"), entry.get("url")
+        if catalog_id and catalog_id != "xh-home" and name and url:
+            catalogs.append({"id": catalog_id, "name": name, "url": url})
+    return catalogs
+
+
 def get_category_catalogs() -> list[dict]:
     """Catalogs = every category on xhamster.com/categories, trending first."""
     # xHamster sometimes answers a datacenter IP (for example a GitHub runner)
@@ -232,8 +248,12 @@ def get_category_catalogs() -> list[dict]:
     popular: dict = {}
     trending: list = []
     for attempt in range(1, 4):
-        html = fetch_html(CATEGORIES_URL)
-        initials = extract_initials(html)
+        try:
+            html = fetch_html(CATEGORIES_URL)
+        except Exception as error:
+            log(f"WARN categories page fetch failed (attempt {attempt}/3): {error}")
+            html = ""
+        initials = extract_initials(html) if html else {}
         layout = initials.get("layoutPage") or {}
         popular = layout.get("popular") or {}
         trending = (popular.get("trending") or {}).get("items") or []
@@ -246,6 +266,14 @@ def get_category_catalogs() -> list[dict]:
         if attempt < 3:
             time.sleep(15)
     if not trending:
+        # A block page must not stop the run: reuse the category list from the
+        # last good run (data/catalogs.json in the checkout). The listing pages
+        # then refresh what they can, and each catalog keeps its old file when
+        # its pages fail.
+        saved = saved_category_catalogs()
+        if saved:
+            log(f"WARN categories page unusable, using {len(saved)} category URLs from the last run")
+            return saved
         raise RuntimeError("trending section not found on categories page")
 
     groups = [trending]
