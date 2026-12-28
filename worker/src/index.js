@@ -51,7 +51,7 @@ const SEARCH_CATALOGS = [
   {
     type: "movie",
     id: "xh-search",
-    name: "Search",
+    name: "xHamster Search",
     extra: [{ name: "search", isRequired: true }, { name: "skip" }],
   },
 ];
@@ -149,7 +149,7 @@ async function handleManifest(env) {
       ...catalogs.map((catalog) => ({
         type: "movie",
         id: catalog.id,
-        name: catalog.name,
+        name: `xHamster · ${catalog.name}`,
         extra: [{ name: "skip" }],
       })),
       ...SEARCH_CATALOGS,
