@@ -88,7 +88,7 @@ export default {
         return handleStream(env, stripJson(segments[2]));
       }
       if (segments[0] === "debug" && segments[1] === "stream" && segments[2]) {
-        return handleDebugStream(env, stripJson(segments[2]));
+        return handleDebugStream(env, stripJson(segments[2]), segments[3] || "");
       }
       return json({ error: "not found" }, 404);
     } catch (error) {
@@ -289,12 +289,18 @@ async function handleStream(env, id) {
 }
 
 // Temporary diagnostic for the stream resolver on the live Worker.
-async function handleDebugStream(env, id) {
+async function handleDebugStream(env, id, host) {
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return json({ error: "no entry" }, 404);
-  const out = { page: entry.p };
+  let pageUrl = entry.p;
+  if (/^[a-z0-9.-]+$/.test(host)) {
+    const parsed = new URL(pageUrl);
+    parsed.hostname = host;
+    pageUrl = parsed.href;
+  }
+  const out = { page: pageUrl };
   try {
-    const response = await fetch(entry.p, {
+    const response = await fetch(pageUrl, {
       headers: {
         "User-Agent": PAGE_UA,
         "Accept-Language": "en-US,en;q=0.9",
