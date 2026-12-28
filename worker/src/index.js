@@ -424,6 +424,9 @@ async function fetchDirectPage(pageUrl) {
 async function fetchJinaPage(pageUrl, apiKey) {
   const headers = {
     "X-Return-Format": "html",
+    // Without this r.jina.ai can return a cached copy of the page: old signed
+    // stream URLs with too few qualities, or no playlist link at all.
+    "X-No-Cache": "true",
     "X-Target-Selector": 'link[rel="preload"], meta[property="og:title"]',
     Accept: "text/html",
   };
