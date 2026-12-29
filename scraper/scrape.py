@@ -385,6 +385,11 @@ def main() -> int:
     catalogs = [{"id": "xh-home", "name": "Home", "url": HOME_URL}]
     catalogs += get_category_catalogs()
 
+    # Home stays first; the genre catalogs are alphabetical.
+    catalogs = catalogs[:1] + sorted(
+        catalogs[1:], key=lambda entry: (entry["name"].casefold(), entry["id"])
+    )
+
     # Fetch every listing page (2 per catalog) in a small thread pool.
     jobs = []
     for catalog in catalogs:

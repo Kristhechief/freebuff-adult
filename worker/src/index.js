@@ -32,17 +32,17 @@ const STOP_WORDS = new Set(
 const FALLBACK_CATALOGS = [
   ["xh-home", "Home"],
   ["xh-cat-amateur", "Amateur"],
-  ["xh-cat-mature", "Mature"],
-  ["xh-cat-homemade", "Homemade"],
-  ["xh-cat-anal", "Anal"],
-  ["xh-cat-bbw", "BBW"],
   ["xh-cat-american", "American"],
+  ["xh-cat-anal", "Anal"],
+  ["xh-cat-asian", "Asian"],
+  ["xh-cat-bbw", "BBW"],
+  ["xh-cat-creampie", "Creampie"],
   ["xh-cat-granny", "Granny"],
+  ["xh-cat-homemade", "Homemade"],
+  ["xh-cat-lesbian", "Lesbian"],
+  ["xh-cat-mature", "Mature"],
   ["xh-cat-milf", "MILF"],
   ["xh-cat-mom", "Mom"],
-  ["xh-cat-asian", "Asian"],
-  ["xh-cat-lesbian", "Lesbian"],
-  ["xh-cat-creampie", "Creampie"],
 ];
 
 // One search catalog per site. Nuvio's search screen sends
@@ -164,7 +164,14 @@ async function handleManifest(env) {
 
 // Category names shown in the Discover genre dropdown (every category except Home).
 function genreOptions(catalogs) {
-  return catalogs.filter((catalog) => catalog.id !== "xh-home").map((catalog) => catalog.name);
+  return catalogs
+    .filter((catalog) => catalog.id !== "xh-home")
+    .map((catalog) => catalog.name)
+    .sort((a, b) => {
+      const x = String(a).toLowerCase();
+      const y = String(b).toLowerCase();
+      return x < y ? -1 : x > y ? 1 : 0;
+    });
 }
 
 async function handleCatalog(env, catalogId, extra) {
