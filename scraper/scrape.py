@@ -47,7 +47,10 @@ FRESH_PAGES = 2
 CRAWL_BUDGET_S = int(os.environ.get("CRAWL_BUDGET_SECONDS", "660"))
 # Older pages fetched per run for each catalog (keeps one run and one commit
 # small; the next run continues at the next page).
-CRAWL_MAX_ROUNDS = int(os.environ.get("CRAWL_MAX_ROUNDS", "5"))
+CRAWL_MAX_ROUNDS = int(os.environ.get("CRAWL_MAX_ROUNDS", "1"))
+# Max videos kept in one catalog. xHamster categories have up to 36,000 pages;
+# storing all of them in the GitHub repo would exceed the repository size limit.
+CATALOG_MAX_ITEMS = int(os.environ.get("CATALOG_MAX_ITEMS", "240"))
 MAX_WORKERS = 8
 TIMEOUT = 25
 
@@ -563,6 +566,9 @@ def main() -> int:
                 items.append(item)
         if not items:
             continue
+        if len(items) >= CATALOG_MAX_ITEMS:
+            items = items[:CATALOG_MAX_ITEMS]
+            next_page[catalog["id"]] = -1
         write_if_changed(target, {"id": catalog["id"], "name": catalog["name"], "items": items})
         kept_ids.add(catalog["id"])
         output_catalogs.append(
@@ -573,15 +579,19 @@ def main() -> int:
                 "count": len(items),
             }
         )
+        fresh_ids = {item["id"] for item in fresh}
         for item in items:
             bucket = meta_shards.setdefault(meta_bucket(item["id"]), {})
             entry = bucket.setdefault(item["id"], {"p": item["pageURL"], "c": []})
             if catalog["id"] not in entry["c"]:
                 entry["c"].append(catalog["id"])
-            # Save the snapshot once, when the title is first seen.
-            if "t" not in entry:
-                entry.update(meta_snapshot(item))
-            search_items.setdefault(item["id"], item)
+            # Snapshot and search row only for the current listing pages: the
+            # older crawled pages stay in the catalog with id, page URL and
+            # catalog ids only, so the repository stays small.
+            if item["id"] in fresh_ids:
+                if "t" not in entry:
+                    entry.update(meta_snapshot(item))
+                search_items.setdefault(item["id"], item)
 
     # Keep meta entries of titles that left the listing pages after the viewer
     # loaded them, so their details and stream lookup still work.
