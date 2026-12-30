@@ -28,27 +28,26 @@ jobs:
       - name: Install script dependencies
         run: pip install requests
 
-      - name: Scrape xHamster listings into data/
-        run: python scraper/scrape.py
-
-      - name: Commit changed data
+      - name: Scrape xHamster listings into data/ and commit
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A data
-          if git diff --cached --quiet; then
-            echo "No data changes"
-          else
+          for attempt in 1 2 3; do
+            # Take the newest main (stream-cache commits and other scrape runs)
+            # and scrape again, so a moved branch never leaves a merge conflict.
+            git fetch origin main
+            git reset --hard origin/main
+            python scraper/scrape.py || exit 1
+            git add -A data
+            if git diff --cached --quiet; then
+              echo "No data changes"
+              exit 0
+            fi
             git commit -m "Update catalog data"
-            # The Worker also commits to data/ (stream URL cache), so the branch
-            # may have moved since checkout. Rebase and try again.
-            pushed=0
-            for attempt in 1 2 3; do
-              if git pull --rebase origin main && git push; then
-                pushed=1
-                break
-              fi
-              sleep 5
-            done
-            [ "$pushed" = 1 ]
-          fi
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "push failed (branch moved), retry $attempt"
+            sleep 5
+          done
+          exit 1
